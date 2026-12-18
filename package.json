@@ -1,0 +1,27 @@
+{
+  "name": "frog-bike-street",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "audio": "tsx scripts/generate-audio.ts",
+    "audio:30s": "tsx scripts/generate-audio.ts --30s",
+    "record": "tsx scripts/record.ts",
+    "record:30s": "tsx scripts/record.ts --30s",
+    "record:game": "tsx scripts/record-game.ts"
+  },
+  "dependencies": {
+    "three": "latest"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/three": "latest",
+    "playwright": "^1.52.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "vite": "^6.2.0"
+  }
+}
