@@ -29,6 +29,7 @@ import {
   smoothstep,
   step,
   texture,
+  uniform,
   uv,
   vec2,
   vec3
@@ -38,6 +39,7 @@ import { cloneHeroTexture, getHeroTextures, type HeroTextures } from './heroText
 import { SUN_DIRECTION } from './street.ts';
 import type { BikeRig } from './bike.ts';
 import type { FrogActionState } from './timeline.ts';
+import type {} from './game/types.ts';
 
 export interface FrogRig {
   root: THREE.Group;
@@ -45,6 +47,8 @@ export interface FrogRig {
   headPivot: THREE.Group;
   /** World-space helper for camera close-up targeting */
   faceTarget: THREE.Object3D;
+  setGameMode(isGame: boolean): void;
+  setRimLight(tint: [number, number, number], strength: number): void;
   update(t: number, crankAngle: number, bike: BikeRig, action: FrogActionState): void;
 }
 
@@ -95,9 +99,22 @@ const frogSpotsTSL = Fn(([p]: [any]) => {
  *  - Translucent lime-cream sticky toe pads on webbed feet & hands
  *  - Warm golden-lime subsurface wrap-lighting & backlit Fresnel rim glow synchronized with golden-hour SUN_DIRECTION
  */
+const createScalarUniform = (v = 0) => uniform(v);
+const createVec3Uniform = (x = 1, y = 1, z = 1) => uniform(new THREE.Vector3(x, y, z));
+type ScalarUniform = ReturnType<typeof createScalarUniform>;
+type Vec3Uniform = ReturnType<typeof createVec3Uniform>;
+
+interface FrogShaderUniforms {
+  uGameFx: ScalarUniform;
+  uRimTint: Vec3Uniform;
+  uRimStrength: ScalarUniform;
+  uFlowIntensity: ScalarUniform;
+}
+
 function createFrogSkinMaterial(
   partMode: 0 | 1 | 2 | 3 | 4 | 5,
   heroTextures: HeroTextures,
+  shaderUniforms: FrogShaderUniforms,
   doubleSide = false,
   useRestAttrs = false
 ): THREE.MeshPhysicalNodeMaterial {
@@ -211,7 +228,9 @@ function createFrogSkinMaterial(
     if (partMode === 0) {
       dorsalGrad = smoothstep(float(-0.14), float(0.12), p.z);
       const backZone = smoothstep(float(0.08), float(-0.02), p.z);
-      spotMask = frogSpotsTSL(p.mul(14.0)).mul(backZone).mul(float(1.0).sub(bellyMask)).mul(0.40);
+      // Subtly richer dorsal spots in Game Mode (uGameFx = 1) for strong chase-view readability; exact 0.40 in Cinema!
+      const spotStrength = mix(float(0.40), float(0.62), shaderUniforms.uGameFx);
+      spotMask = frogSpotsTSL(p.mul(14.0)).mul(backZone).mul(float(1.0).sub(bellyMask)).mul(spotStrength);
     } else if (partMode === 1) {
       dorsalGrad = smoothstep(float(0.15), float(0.02), p.y);
       const crownZone = smoothstep(float(0.04), float(0.10), p.y).mul(smoothstep(float(0.17), float(0.01), p.z));
@@ -295,19 +314,46 @@ function createFrogSkinMaterial(
 
     const sssLime = vec3(0.64, 0.89, 0.16);
     const sssGold = vec3(1.00, 0.76, 0.28);
-    const rimCol = mix(sssLime, sssGold, float(0.36).add(upRim.mul(0.36)));
+    const rimColCinema = mix(sssLime, sssGold, float(0.36).add(upRim.mul(0.36)));
 
-    const sssWrapLight = mix(sssLime, sssGold, bellyMask.mul(0.85)).mul(wrapTerm).mul(0.14 * partSssScale);
+    const sssWrapCinema = mix(sssLime, sssGold, bellyMask.mul(0.85)).mul(wrapTerm).mul(0.14 * partSssScale);
     const rimFactor = fresnel
       .mul(float(0.12).add(sunRim.mul(0.42)).add(upRim.mul(0.15)))
       .add(fresnel.mul(backScatter).mul(0.38 * partSssScale))
       .add(backScatter.mul(0.07 * partSssScale));
-    const rimGlow = rimCol.mul(rimFactor).mul(0.62 * eyelidRimMul);
+    const rimGlowCinema = rimColCinema.mul(rimFactor).mul(0.62 * eyelidRimMul);
     const blushSubsurface = vec3(1.05, 0.44, 0.34).mul(blushMask).mul(
       float(0.07).add(wrapTerm.mul(0.13)).add(fresnel.mul(0.07))
     );
 
-    return sssWrapLight.add(rimGlow).add(blushSubsurface);
+    const cinemaEm = sssWrapCinema.add(rimGlowCinema).add(blushSubsurface);
+
+    // Game-mode district-aware rim, SSS tinting & camera-facing wrap (ensures hero back >= 45 luma at night; Cinema uGameFx=0 untouched!)
+    const rimTint = shaderUniforms.uRimTint;
+    const rimStr = shaderUniforms.uRimStrength;
+    const nDotV = max(dot(nW, viewDirW), float(0.0));
+    const wrapAlbedo = mix(vec3(0.28, 0.56, 0.18), vec3(0.92, 0.83, 0.46), bellyMask);
+    const camWrap = wrapAlbedo.mul(rimTint).mul(0.16).mul(nDotV);
+    const gameRimCol = mix(sssLime.mul(rimTint), rimTint, float(0.46).add(upRim.mul(0.34)));
+    const gameWrap = mix(sssLime.mul(rimTint), rimTint, bellyMask.mul(0.80))
+      .mul(wrapTerm)
+      .mul(0.14 * partSssScale)
+      .mul(mix(float(0.38), float(1.0), rimStr));
+    const gameRimGlow = gameRimCol.mul(rimFactor).mul(0.62 * eyelidRimMul).mul(rimStr);
+    // Progressive Flow x6 (0.35) -> x7 (0.68) -> x8 (1.0) golden-champagne Fresnel rim highlight (Game Mode only!)
+    const flowInt = shaderUniforms.uFlowIntensity;
+    const flowRimCol = mix(vec3(1.0, 0.84, 0.32), vec3(1.16, 0.96, 0.44), flowInt);
+    const flowRimGlow = flowRimCol
+      .mul(fresnel.mul(float(0.62).add(upRim.mul(0.38))))
+      .mul(flowInt)
+      .mul(0.56 * eyelidRimMul);
+    const gameEm = gameWrap
+      .add(gameRimGlow)
+      .add(flowRimGlow)
+      .add(camWrap)
+      .add(blushSubsurface.mul(mix(float(0.65), float(1.0), rimStr)));
+
+    return mix(cinemaEm, gameEm, shaderUniforms.uGameFx);
   })();
 
   return mat;
@@ -1087,33 +1133,63 @@ function buildFrogHandGeometry(openPose: boolean): THREE.BufferGeometry {
   );
 }
 
+/** Exact torso SDF shared by torso mesh and fitted Game-only Grand Tour jersey/satchel kit! */
+function evalTorsoSDF(x: number, y: number, z: number): number {
+  // Chubby pear-shaped frog belly (plump lower tummy + tapered rounded chest)
+  const belly = sdEllipsoid(x, y, z, 0, 0.145, 0.030, 0.170, 0.168, 0.154);
+  const chest = sdEllipsoid(x, y, z, 0, 0.285, 0.012, 0.146, 0.132, 0.125);
+  const neckBase = sdEllipsoid(x, y, z, 0, 0.395, 0.020, 0.108, 0.065, 0.098);
+  // Rounded frog back hump & cute rump seated cleanly on saddle
+  const backHump = sdEllipsoid(x, y, z, 0, 0.215, -0.048, 0.145, 0.155, 0.115);
+  const rump = sdEllipsoid(x, y, z, 0, 0.045, -0.032, 0.148, 0.088, 0.115);
+  // Smoothly blended shoulder & hip haunches
+  const shL = sdSphere(x, y, z, 0.138, 0.320, 0.012, 0.056);
+  const shR = sdSphere(x, y, z, -0.138, 0.320, 0.012, 0.056);
+  const hipL = sdSphere(x, y, z, 0.125, 0.065, 0.008, 0.076);
+  const hipR = sdSphere(x, y, z, -0.125, 0.065, 0.008, 0.076);
+
+  let d = smin(belly, chest, 0.065);
+  d = smin(d, neckBase, 0.045);
+  d = smin(d, backHump, 0.06);
+  d = smin(d, rump, 0.055);
+  d = smin(d, shL, 0.048);
+  d = smin(d, shR, 0.048);
+  d = smin(d, hipL, 0.050);
+  d = smin(d, hipR, 0.050);
+  return d;
+}
+
+/** Find exact point on back (-Z) surface of the frog torso plus outward offset along SDF gradient. */
+function projectOntoTorsoBack(x: number, y: number, offset: number, out: THREE.Vector3): THREE.Vector3 {
+  let zOut = -0.26;
+  let zIn = 0.02;
+  // Find first entry into torso from -Z
+  for (let s = 0; s <= 28; s++) {
+    const zTest = -0.26 + (s / 28) * 0.28;
+    if (evalTorsoSDF(x, y, zTest) <= 0) {
+      zIn = zTest;
+      zOut = Math.max(-0.26, zTest - 0.012);
+      break;
+    }
+  }
+  for (let iter = 0; iter < 12; iter++) {
+    const zm = 0.5 * (zOut + zIn);
+    if (evalTorsoSDF(x, y, zm) <= 0) zIn = zm;
+    else zOut = zm;
+  }
+  const zs = 0.5 * (zOut + zIn);
+  const eps = 0.002;
+  const nx = evalTorsoSDF(x + eps, y, zs) - evalTorsoSDF(x - eps, y, zs);
+  const ny = evalTorsoSDF(x, y + eps, zs) - evalTorsoSDF(x, y - eps, zs);
+  const nz = evalTorsoSDF(x, y, zs + eps) - evalTorsoSDF(x, y, zs - eps);
+  const nLen = Math.hypot(nx, ny, nz) || 1;
+  return out.set(x + (nx / nLen) * offset, y + (ny / nLen) * offset, zs + (nz / nLen) * offset);
+}
+
 /** Build SDF-sculpted chubby tree-frog torso */
 function buildTorsoGeometry(): THREE.BufferGeometry {
   return buildSDFGeometry(
-    (x, y, z) => {
-      // Chubby pear-shaped frog belly (plump lower tummy + tapered rounded chest)
-      const belly = sdEllipsoid(x, y, z, 0, 0.145, 0.030, 0.170, 0.168, 0.154);
-      const chest = sdEllipsoid(x, y, z, 0, 0.285, 0.012, 0.146, 0.132, 0.125);
-      const neckBase = sdEllipsoid(x, y, z, 0, 0.395, 0.020, 0.108, 0.065, 0.098);
-      // Rounded frog back hump & cute rump seated cleanly on saddle
-      const backHump = sdEllipsoid(x, y, z, 0, 0.215, -0.048, 0.145, 0.155, 0.115);
-      const rump = sdEllipsoid(x, y, z, 0, 0.045, -0.032, 0.148, 0.088, 0.115);
-      // Smoothly blended shoulder & hip haunches
-      const shL = sdSphere(x, y, z, 0.138, 0.320, 0.012, 0.056);
-      const shR = sdSphere(x, y, z, -0.138, 0.320, 0.012, 0.056);
-      const hipL = sdSphere(x, y, z, 0.125, 0.065, 0.008, 0.076);
-      const hipR = sdSphere(x, y, z, -0.125, 0.065, 0.008, 0.076);
-
-      let d = smin(belly, chest, 0.065);
-      d = smin(d, neckBase, 0.045);
-      d = smin(d, backHump, 0.06);
-      d = smin(d, rump, 0.055);
-      d = smin(d, shL, 0.048);
-      d = smin(d, shR, 0.048);
-      d = smin(d, hipL, 0.050);
-      d = smin(d, hipR, 0.050);
-      return d;
-    },
+    evalTorsoSDF,
     {
       boundsMin: [-0.23, -0.08, -0.20],
       boundsMax: [0.23, 0.48, 0.23],
@@ -1121,6 +1197,282 @@ function buildTorsoGeometry(): THREE.BufferGeometry {
       smoothIterations: 6
     }
   );
+}
+
+/** Build fitted curved patch projected cleanly onto the frog's back (-Z) facing rear chase camera (+X left, -X right). */
+function buildBackPatchGeometry(
+  halfW: number,
+  yCenter: number,
+  halfH: number,
+  offset: number,
+  oval: boolean,
+  segX = 12,
+  segY = 10
+): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  const pt = new THREE.Vector3();
+
+  for (let iy = 0; iy <= segY; iy++) {
+    const v = iy / segY; // 0 bottom -> 1 top
+    const ny = v * 2 - 1;
+    for (let ix = 0; ix <= segX; ix++) {
+      const u = ix / segX; // 0 viewer-left (+X) -> 1 viewer-right (-X)
+      const nx = u * 2 - 1;
+      // Map square grid smoothly into ellipse when oval=true
+      let lx = nx;
+      let ly = ny;
+      if (oval) {
+        lx = nx * Math.sqrt(Math.max(0, 1 - 0.5 * ny * ny));
+        ly = ny * Math.sqrt(Math.max(0, 1 - 0.5 * nx * nx));
+      }
+      const x = -lx * halfW; // u=0 -> +halfW (viewer's left!), u=1 -> -halfW (viewer's right!)
+      const y = yCenter + ly * halfH;
+      projectOntoTorsoBack(x, y, offset, pt);
+      positions.push(pt.x, pt.y, pt.z);
+      uvs.push(u, v);
+    }
+  }
+
+  const stride = segX + 1;
+  for (let iy = 0; iy < segY; iy++) {
+    for (let ix = 0; ix < segX; ix++) {
+      const a = iy * stride + ix;
+      const b = a + 1;
+      const c = (iy + 1) * stride + ix;
+      const d = c + 1;
+      // CCW when viewed from -Z looking toward +Z -> outward normal faces -Z!
+      indices.push(a, b, d);
+      indices.push(a, d, c);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/** Crisp procedural CanvasTexture for the vintage Parisian Grand Tour oval "07" back number badge. */
+function createRacingBadgeTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 192;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.clearRect(0, 0, 256, 192);
+  // Warm cream vintage cotton race bib oval
+  ctx.save();
+  ctx.beginPath();
+  ctx.ellipse(128, 96, 118, 86, 0, 0, Math.PI * 2);
+  ctx.fillStyle = '#F7EFE0';
+  ctx.fill();
+  ctx.lineWidth = 9;
+  ctx.strokeStyle = '#144B46';
+  ctx.stroke();
+
+  // Inner gilded hairline border
+  ctx.beginPath();
+  ctx.ellipse(128, 96, 104, 73, 0, 0, Math.PI * 2);
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = '#D49E3A';
+  ctx.stroke();
+
+  // Top micro-ribbon kicker
+  ctx.fillStyle = '#C83A30';
+  ctx.font = '800 17px Georgia, serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('GRAND TOUR', 128, 39);
+
+  // Bold high-contrast "07" cycling bib numerals (razor-sharp from rear chase camera!)
+  ctx.fillStyle = '#0F1F26';
+  ctx.font = '900 108px Georgia, serif';
+  ctx.fillText('07', 128, 112);
+
+  // Tiny brass corner safety-pin dots
+  ctx.fillStyle = '#D4A03C';
+  for (const [px, py] of [[42, 66], [214, 66], [42, 126], [214, 126]]) {
+    ctx.beginPath();
+    ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Game-only Grand Tour Hero Back Kit (Opus P1-4):
+ *  - Tailored mint-teal & warm ivory Grand Tour racing jersey stripes hugging the frog's back
+ *  - Crisp vintage oval "07" cycling number badge facing the chase camera
+ *  - Tiny stitched brown leather courier satchel slung cleanly across the back with brass clasps
+ * Completely hidden (`visible = false`) in Cinema Mode!
+ */
+function buildGrandTourBackKit(heroTextures: HeroTextures, shaderUniforms: FrogShaderUniforms): THREE.Group {
+  const kit = new THREE.Group();
+  kit.visible = false; // Strict Cinema Safety: only enabled via setGameMode(true)!
+
+  // 1. Tailored mint & ivory Grand Tour racing jersey back sash (3 vertical stripes hugging the torso SDF!)
+  const jerseyMat = new THREE.MeshPhysicalNodeMaterial({
+    color: new THREE.Color('#FFFFFF'),
+    roughness: 0.78,
+    metalness: 0.0,
+    sheen: 0.45,
+    sheenColor: new THREE.Color('#D8F4EA'),
+    sheenRoughness: 0.75,
+    side: THREE.DoubleSide
+  });
+  const evalJerseyColor = Fn(() => {
+    const u = uv().x;
+    const v = uv().y;
+    const mintCol = vec3(0.15, 0.56, 0.50);
+    const ivoryCol = vec3(0.84, 0.80, 0.70);
+    const goldPiping = vec3(0.84, 0.65, 0.24);
+    const redAccent = vec3(0.76, 0.22, 0.22);
+
+    // Classic cycling jersey bands: wide mint center + crisp ivory outer stripes + thin gold & crimson trim lines
+    const outerIvory = smoothstep(float(0.18), float(0.21), abs(u.sub(0.5)));
+    const outerMintEdge = smoothstep(float(0.36), float(0.39), abs(u.sub(0.5)));
+    const col = mix(mintCol, ivoryCol, outerIvory).toVar();
+    col.assign(mix(col, mintCol.mul(0.82), outerMintEdge));
+    // Thin horizontal gold shoulder & hem trim
+    const hemBand = smoothstep(float(0.10), float(0.06), v).add(smoothstep(float(0.90), float(0.94), v));
+    col.assign(mix(col, goldPiping, clamp(hemBand, float(0.0), float(1.0)).mul(0.85)));
+    // Subtle crimson French Grand Tour center pinstripe
+    const pin = smoothstep(float(0.025), float(0.008), abs(u.sub(0.5)));
+    col.assign(mix(col, redAccent, pin.mul(0.75)));
+    return col;
+  });
+  jerseyMat.colorNode = evalJerseyColor();
+  // Subtle game-only camera-facing wrap keeps racing jersey readable (>= 45 luma) in Carnival Night!
+  jerseyMat.emissiveNode = Fn(() => {
+    const nW = normalize(normalWorld);
+    const vW = normalize(cameraPosition.sub(positionWorld));
+    const nDotV = max(dot(nW, vW), float(0.0));
+    return evalJerseyColor().mul(shaderUniforms.uRimTint).mul(0.16).mul(nDotV).mul(shaderUniforms.uGameFx);
+  })();
+
+  const jerseyPatchGeo = buildBackPatchGeometry(0.118, 0.232, 0.116, 0.0045, false, 14, 12);
+  const jerseyMesh = new THREE.Mesh(jerseyPatchGeo, jerseyMat);
+  jerseyMesh.castShadow = false;
+  jerseyMesh.receiveShadow = true;
+  kit.add(jerseyMesh);
+
+  // 2. Crisp Oval "07" Parisian Cycling Number Badge pinned cleanly OVER the jersey & courier strap (100% unobstructed!)
+  const badgeTex = createRacingBadgeTexture();
+  const badgeMat = new THREE.MeshPhysicalNodeMaterial({
+    color: new THREE.Color('#EFE8DA'),
+    ...(badgeTex ? { map: badgeTex } : {}),
+    roughness: 0.70,
+    metalness: 0.0,
+    sheen: 0.25,
+    sheenColor: new THREE.Color('#FFF5E0'),
+    sheenRoughness: 0.80,
+    side: THREE.DoubleSide
+  });
+  badgeMat.emissiveNode = Fn(() => {
+    const nW = normalize(normalWorld);
+    const vW = normalize(cameraPosition.sub(positionWorld));
+    const nDotV = max(dot(nW, vW), float(0.0));
+    const baseSample = badgeTex ? texture(badgeTex, uv()).rgb : vec3(0.90, 0.86, 0.78);
+    return baseSample.mul(shaderUniforms.uRimTint).mul(0.16).mul(nDotV).mul(shaderUniforms.uGameFx);
+  })();
+  const badgeGeo = buildBackPatchGeometry(0.078, 0.236, 0.060, 0.0155, true, 12, 10);
+  const badgeMesh = new THREE.Mesh(badgeGeo, badgeMat);
+  badgeMesh.castShadow = false;
+  badgeMesh.receiveShadow = true;
+  kit.add(badgeMesh);
+
+  // 3. Stitched Brown Leather Courier Satchel slung diagonally across the frog's back (tucked cleanly beneath the "07" bib!)
+  const leatherMat = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color('#D8C8B4'),
+    map: cloneHeroTexture(heroTextures.leatherBrown, 1.8, 1.8),
+    bumpMap: cloneHeroTexture(heroTextures.leatherBump, 1.8, 1.8),
+    bumpScale: 0.0045,
+    roughness: 0.48,
+    metalness: 0.04,
+    clearcoat: 0.20,
+    clearcoatRoughness: 0.32
+  });
+  const brassMat = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color('#E8B84B'),
+    roughness: 0.20,
+    metalness: 0.92,
+    clearcoat: 0.55
+  });
+
+  // Diagonal leather shoulder strap routed snugly at offset 0.0072 beneath the pinned "07" bib and gently swept low toward right hip!
+  const strapPts: THREE.Vector3[] = [];
+  for (let i = 0; i <= 12; i++) {
+    const s = i / 12;
+    const sx = 0.118 - s * 0.214; // +0.118 (left shoulder) -> -0.096 (right lower hip)
+    const sy = 0.336 - s * 0.224 - Math.sin(s * Math.PI) * 0.036;
+    strapPts.push(projectOntoTorsoBack(sx, sy, 0.0072, new THREE.Vector3()));
+  }
+  const strapCurve = new THREE.CatmullRomCurve3(strapPts);
+  const strapGeo = buildTaperedTube(strapCurve, 22, 6, () => 0.0068);
+  const strapMesh = new THREE.Mesh(strapGeo, leatherMat);
+  strapMesh.castShadow = false;
+  strapMesh.receiveShadow = true;
+  kit.add(strapMesh);
+
+  // Tiny brass strap adjuster buckle near upper-left shoulder (well clear of the "07" badge!)
+  const bucklePos = strapCurve.getPointAt(0.14);
+  const strapBuckle = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.016, 0.009), brassMat);
+  strapBuckle.position.copy(bucklePos);
+  strapBuckle.rotation.set(0.15, -0.25, -0.78);
+  kit.add(strapBuckle);
+
+  // Compact plump stitched courier leather pouch nestled cleanly at lower-right back hip
+  const pouchAnchor = projectOntoTorsoBack(-0.088, 0.106, 0.026, new THREE.Vector3());
+  const pouch = new THREE.Group();
+  pouch.position.copy(pouchAnchor);
+  pouch.rotation.set(-0.18, 0.42, -0.24);
+
+  const bagBody = new THREE.Mesh(new THREE.BoxGeometry(0.112, 0.078, 0.044), leatherMat);
+  bagBody.castShadow = false;
+  bagBody.receiveShadow = true;
+  pouch.add(bagBody);
+
+  // Curved top flap overhanging front of satchel
+  const flap = new THREE.Mesh(new THREE.BoxGeometry(0.116, 0.042, 0.048), leatherMat);
+  flap.position.set(0, 0.022, -0.003);
+  pouch.add(flap);
+
+  // Twin vertical stitched leather keeper straps + gleaming brass clasps
+  for (const bx of [-0.032, 0.032]) {
+    const keeper = new THREE.Mesh(new THREE.BoxGeometry(0.013, 0.056, 0.006), leatherMat);
+    keeper.position.set(bx, 0.008, -0.026);
+    pouch.add(keeper);
+    const clasp = new THREE.Mesh(new THREE.BoxGeometry(0.016, 0.012, 0.008), brassMat);
+    clasp.position.set(bx, -0.010, -0.028);
+    pouch.add(clasp);
+  }
+
+  // Cheeky rolled Parisian dispatch scroll peeking out of upper satchel corner!
+  const scrollMat = new THREE.MeshStandardMaterial({ color: '#E2D0A8', roughness: 0.86 });
+  const scroll = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.013, 0.072, 10), scrollMat);
+  scroll.position.set(0.046, 0.044, 0.004);
+  scroll.rotation.z = -0.58;
+  pouch.add(scroll);
+  const ribbonMat = new THREE.MeshStandardMaterial({ color: '#C83434', roughness: 0.65 });
+  const scrollTie = new THREE.Mesh(new THREE.CylinderGeometry(0.0145, 0.0145, 0.010, 10), ribbonMat);
+  scrollTie.position.copy(scroll.position);
+  scrollTie.rotation.copy(scroll.rotation);
+  pouch.add(scrollTie);
+
+  kit.add(pouch);
+  return kit;
 }
 
 /**
@@ -1397,17 +1749,30 @@ function buildDynamicScarfTail(
   return { mesh, geo, basePos, tassels, length, width, sideOffset, phaseOffset, segsL };
 }
 
-function updateScarfTail(tail: ScarfTail, t: number, steer: number): void {
+function updateScarfTail(
+  tail: ScarfTail,
+  t: number,
+  steer: number,
+  speedNorm?: number,
+  jumpVy?: number
+): void {
   const pos = tail.geo.attributes.position as THREE.BufferAttribute;
   const count = pos.count;
   const L = tail.length;
+  // Cinema Mode passes speedNorm=undefined & jumpVy=undefined -> exact baseline factors (1.0 / 0.0)!
+  const hasDynSpeed = typeof speedNorm === 'number' && Number.isFinite(speedNorm);
+  const spd = hasDynSpeed ? Math.max(0, Math.min(1.5, speedNorm)) : 0;
+  const ampScale = hasDynSpeed ? 0.80 + spd * 0.58 : 1.0;
+  const speedLift = hasDynSpeed ? spd * 0.058 : 0.0;
+  const vyClamp = typeof jumpVy === 'number' && Number.isFinite(jumpVy) ? Math.max(-7, Math.min(9, jumpVy)) : 0;
+  const jumpTrailY = -vyClamp * 0.020;
 
   for (let i = 0; i < count; i++) {
     const bx = tail.basePos[i * 3];
     const by = tail.basePos[i * 3 + 1];
     const bz = tail.basePos[i * 3 + 2]; // 0 to -L
     const u = Math.max(0, Math.min(1, -bz / L));
-    const amp = Math.pow(u, 1.32);
+    const amp = Math.pow(u, 1.32) * ampScale;
 
     // Multi-harmonic traveling wind waves streaming gracefully backward behind shoulder!
     const waveY =
@@ -1421,8 +1786,8 @@ function updateScarfTail(tail: ScarfTail, t: number, steer: number): void {
       tail.sideOffset * (0.18 + 0.52 * u) -
       steer * 0.14 * u;
 
-    // Slight graceful lift in forward airflow + soft downward drape
-    const drapeY = -0.062 * u + 0.034 * Math.sin(u * Math.PI);
+    // Slight graceful lift in forward airflow + dynamic speed lift & airborne slipstream trail
+    const drapeY = (-0.062 + speedLift + jumpTrailY) * u + 0.034 * Math.sin(u * Math.PI);
 
     // Rigid 2D rotation of the full 3D pill cross-section so plush thickness never squashes when twisting!
     const twist = (0.42 * Math.sin(u * 5.0 - t * 7.5 + tail.phaseOffset) + tail.sideOffset * 0.85) * amp;
@@ -1432,7 +1797,7 @@ function updateScarfTail(tail: ScarfTail, t: number, steer: number): void {
     const ry = bx * st + by * ct;
 
     // Subtle foreshortening when flapping
-    const zShort = bz * (1.0 - 0.04 * amp);
+    const zShort = bz * (1.0 - 0.04 * Math.min(1.4, amp));
 
     pos.setXYZ(i, rx + waveX, ry + waveY + drapeY, zShort);
   }
@@ -1442,14 +1807,16 @@ function updateScarfTail(tail: ScarfTail, t: number, steer: number): void {
   // Position fuller cream wool fringe tassels cleanly along trailing hem (u = 1)
   const tipU = 1.0;
   const tipWaveY =
-    0.052 * Math.sin(tipU * 7.2 - t * 11.2 + tail.phaseOffset) +
-    0.020 * Math.sin(tipU * 13.5 - t * 17.5 + tail.phaseOffset * 1.7);
+    (0.052 * Math.sin(tipU * 7.2 - t * 11.2 + tail.phaseOffset) +
+      0.020 * Math.sin(tipU * 13.5 - t * 17.5 + tail.phaseOffset * 1.7)) *
+    ampScale;
   const tipWaveX =
-    0.058 * Math.sin(tipU * 5.6 - t * 8.4 + tail.phaseOffset + 1.1) +
-    0.022 * Math.cos(tipU * 10.2 - t * 14.0 + tail.phaseOffset) +
+    (0.058 * Math.sin(tipU * 5.6 - t * 8.4 + tail.phaseOffset + 1.1) +
+      0.022 * Math.cos(tipU * 10.2 - t * 14.0 + tail.phaseOffset)) *
+      ampScale +
     tail.sideOffset * 0.70 -
     steer * 0.14;
-  const tipTwist = 0.42 * Math.sin(5.0 - t * 7.5 + tail.phaseOffset) + tail.sideOffset * 0.85;
+  const tipTwist = (0.42 * Math.sin(5.0 - t * 7.5 + tail.phaseOffset) + tail.sideOffset * 0.85) * ampScale;
   const tipSpan = tail.width * 0.94;
 
   for (let k = 0; k < tail.tassels.length; k++) {
@@ -1457,7 +1824,7 @@ function updateScarfTail(tail: ScarfTail, t: number, steer: number): void {
     const tm = tail.tassels[k];
     tm.position.set(
       tipWaveX + frac * Math.cos(tipTwist),
-      tipWaveY - 0.062 + frac * Math.sin(tipTwist),
+      tipWaveY - 0.062 + speedLift + jumpTrailY + frac * Math.sin(tipTwist),
       -L * 0.96 - 0.004
     );
     tm.rotation.y = 0.28 * Math.sin(t * 14.5 + k * 1.15 + tail.phaseOffset);
@@ -1470,11 +1837,19 @@ export function createFrog(): FrogRig {
   const heroTextures = getHeroTextures();
   const root = new THREE.Group();
 
-  const torsoMat = createFrogSkinMaterial(0, heroTextures);
-  const headMat = createFrogSkinMaterial(1, heroTextures);
-  const limbMat = createFrogSkinMaterial(2, heroTextures, false, true);
-  const footMat = createFrogSkinMaterial(3, heroTextures);
-  const gripHandMat = createFrogSkinMaterial(5, heroTextures);
+  // Shared game-only FX & district rim uniforms (defaults to Cinema baseline: uGameFx=0.0!)
+  const shaderUniforms: FrogShaderUniforms = {
+    uGameFx: createScalarUniform(0.0),
+    uRimTint: createVec3Uniform(1.0, 0.82, 0.52),
+    uRimStrength: createScalarUniform(1.0),
+    uFlowIntensity: createScalarUniform(0.0)
+  };
+
+  const torsoMat = createFrogSkinMaterial(0, heroTextures, shaderUniforms);
+  const headMat = createFrogSkinMaterial(1, heroTextures, shaderUniforms);
+  const limbMat = createFrogSkinMaterial(2, heroTextures, shaderUniforms, false, true);
+  const footMat = createFrogSkinMaterial(3, heroTextures, shaderUniforms);
+  const gripHandMat = createFrogSkinMaterial(5, heroTextures, shaderUniforms);
   const eyeMat = createFrogEyeMaterial(heroTextures);
   const scarfCollarMat = createRedKnitScarfMaterial(heroTextures, 2.2, 6.8, false);
   const scarfKnotMat = createRedKnitScarfMaterial(heroTextures, 2.4, 2.4, false);
@@ -1490,6 +1865,10 @@ export function createFrog(): FrogRig {
   torsoMesh.castShadow = true;
   torsoMesh.receiveShadow = true;
   torsoGroup.add(torsoMesh);
+
+  // Removable Game-Only Grand Tour Racing Jersey trim + oval "07" badge + stitched courier satchel
+  const grandTourBackKit = buildGrandTourBackKit(heroTextures, shaderUniforms);
+  torsoGroup.add(grandTourBackKit);
 
   // --- HEAD PIVOT (wide flat tree-frog head, golden eyes, smile, throat sac, cycling cap) ---
   const headPivot = new THREE.Group();
@@ -1531,7 +1910,7 @@ export function createFrog(): FrogRig {
   // --- BIG GLOSSY GOLDEN-AMBER EYES + EXPRESSIVE BROW ARCHES + HAPPY LOWER-LID CRINKLES + SLOW BLINKS ---
   const eyeGeo = new THREE.SphereGeometry(0.056, 32, 24);
   const lidGeo = new THREE.SphereGeometry(0.0595, 26, 16, 0, Math.PI * 2, 0, Math.PI * 0.54);
-  const lidMat = createFrogSkinMaterial(4, heroTextures, true);
+  const lidMat = createFrogSkinMaterial(4, heroTextures, shaderUniforms, true);
 
   const upperEyelids: THREE.Group[] = [];
   for (const side of [-1, 1]) {
@@ -1841,6 +2220,7 @@ export function createFrog(): FrogRig {
   const vLocalOffset = new THREE.Vector3();
   const vHandTarget = new THREE.Vector3();
   const vWaveTarget = new THREE.Vector3();
+  const vStyleTarget = new THREE.Vector3();
   const vElbow = new THREE.Vector3();
   const vWrist = new THREE.Vector3();
   const invFrameMat = new THREE.Matrix4();
@@ -1856,6 +2236,33 @@ export function createFrog(): FrogRig {
   const tmpAxisX = new THREE.Vector3(1, 0, 0);
   const qGripToWaveBase = new THREE.Quaternion().setFromAxisAngle(tmpAxisX, Math.PI * 0.42);
   const vWavePole = new THREE.Vector3(-0.78, -0.95, 0.15).normalize();
+  const vStylePole = new THREE.Vector3(-0.92, -0.40, -0.10).normalize();
+
+  let gameModeEnabled = false;
+  const cinemaThroatColor = new THREE.Color('#F5E8B0');
+  const gameThroatColor = new THREE.Color('#C9D88A');
+  const cinemaThroatEmissive = new THREE.Color('#E8C868');
+  const gameThroatEmissive = new THREE.Color('#9CB058');
+  const cinemaThroatSheen = new THREE.Color('#FFF8D6');
+  const gameThroatSheen = new THREE.Color('#DCE8A6');
+
+  function setGameMode(isGame: boolean): void {
+    if (gameModeEnabled === isGame) return;
+    gameModeEnabled = isGame;
+    shaderUniforms.uGameFx.value = isGame ? 1.0 : 0.0;
+    if (!isGame) {
+      shaderUniforms.uFlowIntensity.value = 0.0;
+    }
+    grandTourBackKit.visible = isGame;
+    throatSacMat.color.copy(isGame ? gameThroatColor : cinemaThroatColor);
+    throatSacMat.emissive.copy(isGame ? gameThroatEmissive : cinemaThroatEmissive);
+    throatSacMat.sheenColor.copy(isGame ? gameThroatSheen : cinemaThroatSheen);
+  }
+
+  function setRimLight(tint: [number, number, number], strength: number): void {
+    shaderUniforms.uRimTint.value.set(tint[0], tint[1], tint[2]);
+    shaderUniforms.uRimStrength.value = Math.max(0, Math.min(1.5, Number.isFinite(strength) ? strength : 1.0));
+  }
 
   function update(t: number, crankAngle: number, bike: BikeRig, action: FrogActionState): void {
     // Frog root lives in bike.frameGroup space!
@@ -1865,32 +2272,104 @@ export function createFrog(): FrogRig {
     bike.frameGroup.getWorldQuaternion(qFrameWorld);
     qFrameWorldInv.copy(qFrameWorld).invert();
 
-    // 1. Torso sits on saddle with cheerful pedaling bob, organic breathing & natural cycling forward lean
+    // Expressive optional gameplay pose channels (all 0 in Cinema Mode -> 100% unchanged!)
+    const tuck = action.tuck ?? 0;
+    const brace = action.brace ?? 0;
+    const styleHold = Math.max(0, Math.min(1, action.styleHold ?? 0));
+    const hasFlowIntensity = action.flowIntensity !== undefined && Number.isFinite(action.flowIntensity);
+    const flowIntensity = hasFlowIntensity ? Math.max(0, Math.min(1, action.flowIntensity!)) : 0;
+    shaderUniforms.uFlowIntensity.value = gameModeEnabled ? flowIntensity : 0.0;
+    const baseCheer = action.cheer ?? 0;
+    // Scale frog cheer progressively across Flow x6 (0.35) -> x7 (0.68) -> x8 (1.0)
+    const cheer = hasFlowIntensity
+      ? Math.max(baseCheer * (0.42 + 0.58 * flowIntensity), flowIntensity)
+      : baseCheer;
+    const panic = action.panic ?? 0;
+    const trick = action.trick ?? 0;
+
+    // 1. Torso sits on saddle with cheerful pedaling bob, organic breathing & responsive gameplay posture!
+    // In Game Mode, shoulders twist naturally with handlebar steering (and open slightly on one-hand Style Hold)
+    // while capping stacked pitch/lift/roll so hands stay locked on grips and elbows stay <= 135° pinch-free;
+    // Cinema Mode (gameModeEnabled === false) stays 100% locked to exact baseline values!
+    const bikeSteer = gameModeEnabled ? bike.steerAngle : 0;
+    const steerFrac = gameModeEnabled ? Math.min(1.0, Math.abs(bikeSteer) / 0.52) : 0;
+    const tuckBrace = tuck * brace;
+    const yawFactor = 0.56 + 0.24 * tuckBrace;
+    const torsoYaw = gameModeEnabled ? bikeSteer * yawFactor - 0.18 * styleHold : 0;
+    const effBrace = gameModeEnabled ? brace * (1.0 - 0.72 * tuck) : brace;
+    const fwdTuckRelief = gameModeEnabled ? 1.0 - (0.34 + 0.24 * tuckBrace) * steerFrac : 1.0;
+    const backRelief = gameModeEnabled ? 1.0 - 0.65 * steerFrac : 1.0;
+    const noTuck = Math.max(0.0, 1.0 - tuck * 0.9 - brace * 0.6);
+    const steerPitchFwd = gameModeEnabled ? (0.08 * steerFrac + 0.05 * styleHold) * noTuck : 0;
+    const steerShiftZ = gameModeEnabled ? (0.015 * steerFrac + 0.014 * styleHold) * noTuck : 0;
+    const steerSquatY = gameModeEnabled ? -0.012 * steerFrac : 0;
+
+    const rawRaise = 0.018 * cheer + 0.015 * trick + 0.026 * styleHold;
+    const rawBackPitch = 0.08 * cheer + 0.11 * panic + 0.06 * trick + 0.14 * styleHold;
+    const rawBackShift = 0.016 * panic + 0.014 * styleHold;
+    const cappedRaise = gameModeEnabled ? Math.min(0.014, rawRaise) : rawRaise;
+    const cappedBackPitch = gameModeEnabled ? Math.min(0.11, rawBackPitch) : rawBackPitch;
+    const cappedBackShift = gameModeEnabled ? Math.min(0.012, rawBackShift) : rawBackShift;
+
+    const dropDown = gameModeEnabled
+      ? Math.max(-0.048, -0.032 * tuck - 0.044 * effBrace)
+      : -0.032 * tuck - 0.044 * brace;
+    const fwdShift = gameModeEnabled
+      ? Math.min(0.024, (0.028 * tuck + 0.012 * effBrace) * fwdTuckRelief)
+      : 0.028 * tuck + 0.012 * brace;
+    const fwdPitch = gameModeEnabled
+      ? Math.min(0.22, (0.25 * tuck + 0.13 * effBrace) * fwdTuckRelief)
+      : 0.25 * tuck + 0.13 * brace;
+
+    const poseDropY = dropDown + cappedRaise * backRelief + steerSquatY;
+    const poseShiftZ = fwdShift - cappedBackShift * backRelief + steerShiftZ;
+    const posePitch = fwdPitch - cappedBackPitch * backRelief + steerPitchFwd;
+    const poseRoll =
+      0.065 * panic * Math.sin(t * 26.0) +
+      0.04 * cheer * Math.sin(t * 5.2) +
+      0.095 * styleHold * Math.sin(t * 6.2);
+
+    const rawTorsoPitch = 0.27 + action.bodyPitch + posePitch;
+    const torsoPitch = gameModeEnabled
+      ? Math.min(rawTorsoPitch, 0.56 - 0.05 * steerFrac)
+      : rawTorsoPitch;
+    const rawTorsoRoll = action.bodyRoll + poseRoll;
+    const torsoRoll = gameModeEnabled
+      ? Math.max(-0.15, Math.min(0.15, rawTorsoRoll))
+      : rawTorsoRoll;
+
     torsoGroup.position.set(
       0,
-      bike.anchors.saddleSeat.y + action.bodyBob,
-      bike.anchors.saddleSeat.z + 0.008
+      bike.anchors.saddleSeat.y + action.bodyBob + poseDropY,
+      bike.anchors.saddleSeat.z + 0.008 + poseShiftZ
     );
-    torsoGroup.rotation.set(0.27 + action.bodyPitch, 0, action.bodyRoll);
+    torsoGroup.rotation.set(torsoPitch, torsoYaw, torsoRoll);
     // Subtle living-stillness breathing chest scale (keeps frog alive during hero hold!)
     const breathScale = 1.0 + 0.014 * (action.breath - 0.5);
     torsoMesh.scale.set(breathScale, 1.0 + 0.008 * (action.breath - 0.5), breathScale);
+    if (gameModeEnabled) {
+      grandTourBackKit.scale.copy(torsoMesh.scale);
+    }
 
-    // 2. Head look-around (counter-pitched so frog gazes joyfully level down the street!)
+    // 2. Head look-around (counter-pitched during aero tuck so frog peers fiercely ahead; bright lift on cheer & styleHold!)
+    const headPosePitch = -0.22 * tuck + 0.14 * brace - 0.15 * cheer - 0.08 * panic - 0.15 * styleHold;
+    const headPoseYaw = 0.16 * styleHold - (gameModeEnabled ? bikeSteer * yawFactor * 0.35 : 0);
+    const headPoseRoll = 0.08 * panic * Math.cos(t * 22.0) - 0.08 * cheer * Math.sin(t * 4.5) - 0.12 * styleHold;
     headPivot.rotation.set(
-      -0.23 + action.headPitch,
-      action.headYaw,
-      action.headRoll
+      -0.23 + action.headPitch + headPosePitch,
+      action.headYaw + headPoseYaw,
+      action.headRoll + headPoseRoll
     );
 
-    // 3. Two slow blinks (upper green eyelids open wide for big golden eyes, close cleanly on blink!)
+    // 3. Two slow blinks + expressive wide-eyed cheer/panic/styleHold or braced landing squint!
+    const eyeExpr = Math.max(-0.26, Math.min(0.42, 0.34 * brace - 0.14 * cheer - 0.22 * panic - 0.15 * styleHold));
     for (const lid of upperEyelids) {
       // -0.78 rad = wide open sparkling golden eyes, +0.56 rad = softly closed lid
-      lid.rotation.x = -0.78 + action.blink * 1.34;
+      lid.rotation.x = Math.max(-0.98, Math.min(0.58, -0.78 + action.blink * 1.34 + eyeExpr * (1.0 - action.blink)));
     }
 
     // 4. Throat-sac puff (~9.1s / 14.8s "ribbit!") with subtle pre-ribbit intake anticipation!
-    const p = action.throatPuff;
+    const p = Math.min(1.0, action.throatPuff + 0.20 * styleHold);
     const pre = action.puffAnticipate;
     throatSac.scale.set(
       1.02 - 0.08 * pre + 0.44 * p,
@@ -1898,11 +2377,14 @@ export function createFrog(): FrogRig {
       0.85 - 0.06 * pre + 0.56 * p
     );
     throatSac.position.set(0, -0.024 + 0.008 * pre - 0.040 * p, 0.095 - 0.006 * pre + 0.038 * p);
-    throatSacMat.emissiveIntensity = 0.06 + 0.22 * p;
+    throatSacMat.emissiveIntensity = 0.06 + 0.22 * p + 0.10 * flowIntensity * (gameModeEnabled ? 1 : 0);
 
-    // 5. Dynamic wind-blown red knit scarf
-    updateScarfTail(scarfTailA, t, bike.forkPivot.rotation.y);
-    updateScarfTail(scarfTailB, t, bike.forkPivot.rotation.y);
+    // 5. Dynamic wind-blown red knit scarf (driven by speedNorm & jumpVy in Game Mode; exact baseline in Cinema!)
+    const scarfSteer = gameModeEnabled
+      ? Math.max(-0.36, Math.min(0.36, bikeSteer))
+      : bike.forkPivot.rotation.y;
+    updateScarfTail(scarfTailA, t, scarfSteer, action.speedNorm, action.jumpVy);
+    updateScarfTail(scarfTailB, t, scarfSteer, action.speedNorm, action.jumpVy);
 
     torsoGroup.updateMatrixWorld(true);
 
@@ -1959,8 +2441,13 @@ export function createFrog(): FrogRig {
 
       vHandTarget.copy(vLocalOffset).applyQuaternion(qGripFrame).add(vGripPos);
 
-      // Right hand (side === -1) lifts cleanly off leather grip & waves brightly to front camera!
-      const isWaving = arm.side === -1 && action.waveBlend > 0.001;
+      // Right hand (side === -1) lifts cleanly off leather grip for joyful wave OR confident Style Hold one-hand air salute!
+      const rightLiftBlend = arm.side === -1 ? Math.max(action.waveBlend, styleHold) : 0;
+      const isWaving = arm.side === -1 && rightLiftBlend > 0.001;
+      const styleMix =
+        isWaving && styleHold > 0.001
+          ? styleHold / Math.max(0.001, action.waveBlend + styleHold)
+          : 0;
       if (isWaving) {
         // Raised cheerful waving position clearly beside frog's right cheek, open palm facing camera!
         vWaveTarget.set(
@@ -1968,9 +2455,18 @@ export function createFrog(): FrogRig {
           1.34 + 0.032 * Math.cos(action.waveOsc * 2.0),
           0.09
         );
+        if (styleMix > 0.001) {
+          // Confident one-hand celebratory air pose extending proudly up & outward while holding Wave!
+          vStyleTarget.set(
+            -0.45 + 0.042 * Math.sin(t * 7.5),
+            1.44 + 0.036 * Math.cos(t * 7.5),
+            0.03
+          );
+          vWaveTarget.lerp(vStyleTarget, styleMix);
+        }
         // Parabolic lift + backward bar-clearance arc so fingers never clip the grip when releasing or regripping!
-        const liftArc = Math.sin(action.waveBlend * Math.PI) * 0.085;
-        vHandTarget.lerp(vWaveTarget, action.waveBlend);
+        const liftArc = Math.sin(rightLiftBlend * Math.PI) * 0.085;
+        vHandTarget.lerp(vWaveTarget, rightLiftBlend);
         vHandTarget.y += liftArc;
         vHandTarget.x -= liftArc * 0.45;
         vHandTarget.z -= liftArc * 0.35;
@@ -1979,23 +2475,31 @@ export function createFrog(): FrogRig {
       // Elbow bends gracefully outward, slightly downward and back (with crisp anticipation dip before wave lift!)
       vPole.set(arm.side * 0.85, -0.58 - (arm.side === -1 ? 0.24 * action.waveAnticipate : 0), -0.45).normalize();
       if (isWaving) {
-        // Drop elbow naturally during high wave so arm silhouette looks friendly and expressive
-        vPole.lerp(vWavePole, action.waveBlend);
+        // Drop elbow naturally during high wave, or lift slightly outward during confident Style Hold!
+        vPole.lerp(vWavePole, rightLiftBlend * (1.0 - styleMix));
+        if (styleMix > 0.001) {
+          vPole.lerp(vStylePole, rightLiftBlend * styleMix);
+        }
       }
 
       solveTwoBoneIK(vShoulder, vHandTarget, vPole, UPPER_ARM_LEN, FOREARM_LEN, vElbow, vWrist);
 
       updateContinuousLimb(arm.limb, vShoulder, vElbow, vWrist, vPole);
 
-      // Orient frog hand: exact grip-frame alignment (tracks fork steer!) or smooth slerp into overlapping wave!
+      // Orient frog hand: exact grip-frame alignment (tracks fork steer!) or smooth slerp into overlapping wave / Style Hold!
       arm.handGroup.position.copy(vWrist);
-      if (isWaving && action.waveBlend > 0.28) {
+      if (isWaving && rightLiftBlend > 0.28) {
         arm.gripHand.visible = false;
         arm.waveHand.visible = true;
-        const openT = Math.min(1, (action.waveBlend - 0.28) / 0.45);
+        const openT = Math.min(1, (rightLiftBlend - 0.28) / 0.45);
         const openSmooth = openT * openT * (3 - 2 * openT);
         // Wrist lags ~55ms behind forearm wave arc (action.waveWristOsc) for authentic Pixar follow-through!
-        eWave.set(0.12, -0.18, 0.22 + 0.40 * action.waveWristOsc);
+        const styleWristFlourish = styleMix * 0.26 * Math.sin(t * 7.5 - 0.35);
+        eWave.set(
+          0.12 - 0.14 * styleMix,
+          -0.18 - 0.24 * styleMix,
+          0.22 + 0.40 * action.waveWristOsc * (1.0 - styleMix) + styleWristFlourish
+        );
         qWaveGoal.setFromEuler(eWave);
         qOpenLift.copy(qGripFrame).multiply(qGripToWaveBase);
         arm.handGroup.quaternion.copy(qOpenLift).slerp(qWaveGoal, openSmooth);
@@ -2004,7 +2508,7 @@ export function createFrog(): FrogRig {
         arm.waveHand.visible = false;
         arm.handGroup.quaternion.copy(qGripFrame);
         if (isWaving) {
-          const releaseT = action.waveBlend / 0.28;
+          const releaseT = rightLiftBlend / 0.28;
           qReleaseTilt.setFromAxisAngle(tmpAxisX, -0.32 * releaseT);
           arm.handGroup.quaternion.multiply(qReleaseTilt);
         }
@@ -2017,6 +2521,8 @@ export function createFrog(): FrogRig {
     torsoGroup,
     headPivot,
     faceTarget,
+    setGameMode,
+    setRimLight,
     update
   };
 }

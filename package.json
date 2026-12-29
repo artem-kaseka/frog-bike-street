@@ -11,7 +11,9 @@
     "audio:30s": "tsx scripts/generate-audio.ts --30s",
     "record": "tsx scripts/record.ts",
     "record:30s": "tsx scripts/record.ts --30s",
-    "record:game": "tsx scripts/record-game.ts"
+    "record:game": "tsx scripts/record-game.ts",
+    "record:aaa": "tsx scripts/record-aaa-demo.ts",
+    "record:demo": "tsx scripts/record-gameplay-demo.ts"
   },
   "dependencies": {
     "three": "latest"

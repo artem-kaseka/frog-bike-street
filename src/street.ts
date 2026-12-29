@@ -12,12 +12,14 @@ import {
   exp,
   float,
   floor,
+  fract,
   fwidth,
   instancedArray,
   instancedBufferAttribute,
   instanceIndex,
   length,
   max,
+  min,
   mix,
   modelWorldMatrix,
   mx_noise_vec3,
@@ -27,6 +29,7 @@ import {
   positionLocal,
   positionWorld,
   pow,
+  reflect,
   select,
   sin,
   smoothstep,
@@ -41,6 +44,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { SeededRNG, smoothstep as smoothstepJS } from './rng.ts';
 import { bikeZ, PIGEON_TAKEOFF_TIME } from './timeline.ts';
 import { loadStreetTextures, type StreetTextures } from './streetTextures.ts';
+import type { LevelThemeConfig } from './game/types.ts';
 
 export const SUN_DIRECTION = new THREE.Vector3(-0.22, 0.39, 0.89).normalize();
 export const TILE_LENGTH = 18.0;
@@ -50,7 +54,9 @@ const BUILDING_X = ROAD_HALF_WIDTH + SIDEWALK_WIDTH; // 5.40m
 
 export interface StreetSystem {
   root: THREE.Group;
-  update(t: number, focusZ: number, renderer?: THREE.WebGPURenderer): void;
+  update(t: number, focusZ: number, renderer?: THREE.WebGPURenderer, camPos?: THREE.Vector3): void;
+  setTheme(theme: LevelThemeConfig): void;
+  setGameplayMode(isGame: boolean): void;
   ready: Promise<void>;
   dustCount: number;
   usesGpuComputeDust: boolean;
@@ -292,13 +298,20 @@ function createVineBannerGeometry(
 const SUN_DIR_NODE = vec3(SUN_DIRECTION.x, SUN_DIRECTION.y, SUN_DIRECTION.z);
 const createTimeUniform = () => uniform(0.0);
 type TimeUniform = ReturnType<typeof createTimeUniform>;
+const createVec3Uniform = (x = 1, y = 1, z = 1) => uniform(new THREE.Vector3(x, y, z));
+type Vec3Uniform = ReturnType<typeof createVec3Uniform>;
 
-/** Nano Banana 3 PBR European cobblestone road material in pure TSL with distance anti-moiré normal attenuation */
-function createCobblestoneMaterial(textures: StreetTextures): THREE.MeshStandardNodeMaterial {
+/** Nano Banana 3 PBR European cobblestone road material in pure TSL with distance anti-moiré normal attenuation, wet rain sheen & real streetlamp puddle streaks */
+function createCobblestoneMaterial(
+  textures: StreetTextures,
+  uCobbleWetness: TimeUniform,
+  uTime: TimeUniform,
+  uRainStrength: TimeUniform,
+  uLampPositions: readonly Vec3Uniform[]
+): THREE.MeshStandardNodeMaterial {
   const mat = new THREE.MeshStandardNodeMaterial({
     color: new THREE.Color('#FFFFFF'),
-    roughnessMap: textures.cobbleRoughness,
-    roughness: 0.94,
+    roughness: 1.0,
     metalness: 0.0
   });
 
@@ -309,7 +322,28 @@ function createCobblestoneMaterial(textures: StreetTextures): THREE.MeshStandard
     const trackWear = exp(pow(abs(positionWorld.x).sub(0.65), float(2.0)).mul(-1.45));
     base.mulAssign(float(0.95).add(trackWear.mul(0.08)));
     const gutter = smoothstep(float(2.55), float(2.90), abs(positionWorld.x));
-    return mix(base, base.mul(vec3(0.68, 0.66, 0.64)), gutter.mul(0.55));
+    base.assign(mix(base, base.mul(vec3(0.68, 0.66, 0.64)), gutter.mul(0.55)));
+    // Darken wet cobblestones richly (rain-soaked granite) while leaving dry L1 untouched!
+    const puddleNoise = sin(positionWorld.x.mul(1.85).add(positionWorld.z.mul(0.42)))
+      .mul(cos(positionWorld.z.mul(0.31).sub(positionWorld.x.mul(1.1))))
+      .mul(0.5)
+      .add(0.5);
+    const wetDarken = mix(float(1.0), mix(float(0.54), float(0.38), puddleNoise), uCobbleWetness);
+    return base.mul(wetDarken);
+  })();
+
+  mat.roughnessNode = Fn(() => {
+    const dryRough = texture(textures.cobbleRoughness, uv()).g.mul(0.94);
+    const puddleMask = smoothstep(
+      float(0.34),
+      float(0.74),
+      sin(positionWorld.x.mul(1.65).add(positionWorld.z.mul(0.38)))
+        .mul(cos(positionWorld.z.mul(0.28).sub(positionWorld.x.mul(0.9))))
+        .mul(0.5)
+        .add(0.5)
+    );
+    const wetRough = mix(float(0.50), float(0.24), puddleMask);
+    return mix(dryRough, wetRough, uCobbleWetness);
   })();
 
   mat.normalNode = Fn(() => {
@@ -317,19 +351,88 @@ function createCobblestoneMaterial(textures: StreetTextures): THREE.MeshStandard
     // Smooth distance normal attenuation prevents far crane-shot cobblestone moiré!
     const fwRoad = length(fwidth(positionWorld.xz));
     const normalFade = float(1.0).sub(smoothstep(float(0.10), float(0.42), fwRoad));
-    return normalize(mix(normalViewGeometry, mapped, mix(float(0.28), float(1.0), normalFade)));
+    const wetFlatten = mix(float(1.0), float(0.40), uCobbleWetness);
+    return normalize(mix(normalViewGeometry, mapped, mix(float(0.28), float(1.0), normalFade).mul(wetFlatten)));
+  })();
+
+  // Analytic warm reflection streaks from the 8 REAL nearby streetlamps (tiles c..c+3), broken up by real cobble normals + rain ripples!
+  // Evaluates to exact vec3(0.0) when uCobbleWetness <= 0.10 (Cinema Mode & dry morning 100% untouched!).
+  mat.emissiveNode = Fn(() => {
+    const wetGate = smoothstep(float(0.10), float(0.30), uCobbleWetness).toVar();
+    const puddleMask = smoothstep(
+      float(0.28),
+      float(0.76),
+      sin(positionWorld.x.mul(1.65).add(positionWorld.z.mul(0.38)))
+        .mul(cos(positionWorld.z.mul(0.28).sub(positionWorld.x.mul(0.9))))
+        .mul(0.5)
+        .add(0.5)
+    ).toVar();
+
+    // Real cobblestone normal texture perturbation + organic rain-ripple normals (ZERO woven sin(22x)*cos(22z) grid!)
+    const wp = positionWorld;
+    const fwRoad = length(fwidth(wp.xz));
+    const normalFade = float(1.0).sub(smoothstep(float(0.10), float(0.42), fwRoad));
+    const cobbleSlope = texture(textures.cobbleNormal, uv()).xy.mul(2.0).sub(1.0).mul(0.06).mul(normalFade);
+    const rippleA = sin(wp.x.mul(13.0).add(wp.z.mul(9.0)).sub(uTime.mul(14.0)))
+      .mul(cos(wp.z.mul(11.0).sub(wp.x.mul(7.0)).add(uTime.mul(10.5))))
+      .mul(normalFade);
+    const rippleB = sin(wp.x.mul(23.0).sub(wp.z.mul(19.0)).add(uTime.mul(19.0))).mul(normalFade);
+    const rippleAmp = float(0.022).add(uRainStrength.mul(0.048));
+    const ripNx = rippleA.mul(rippleAmp).add(cobbleSlope.x);
+    const ripNz = rippleB.mul(rippleAmp).add(cobbleSlope.y);
+    const wetN = normalize(vec3(ripNx, float(1.0), ripNz)).toVar();
+
+    const toCam = normalize(cameraPosition.sub(wp)).toVar();
+    const refl = reflect(toCam.negate(), wetN).toVar();
+    const fresnel = pow(clamp(float(1.0).sub(max(dot(wetN, toCam), float(0.0))), float(0.0), float(1.0)), float(3.4)).toVar();
+
+    const evalLampStreak = (lampPos: any) => {
+      const toLamp = lampPos.sub(wp);
+      const dist = length(toLamp);
+      const lDir = toLamp.div(max(dist, float(0.1)));
+      // Anisotropic wet-pavement streak: crisp tight horizontal column (x), elongated vertically down the road (y/z)
+      const dx = abs(refl.x.sub(lDir.x)).mul(5.2);
+      const dy = abs(refl.y.sub(lDir.y)).mul(1.25);
+      const dz = abs(refl.z.sub(lDir.z)).mul(1.15);
+      const lobe = exp(dx.mul(dx).add(dy.mul(dy)).add(dz.mul(dz)).negate().mul(2.8));
+      const atten = float(1.0).div(float(1.0).add(dist.mul(dist).mul(0.0085)));
+      return lobe.mul(atten);
+    };
+
+    // Loop over the EXACT SAME 8 real streetlamps (tiles c..c+3) for every fragment -> ZERO 9m discontinuity seams!
+    const lampSum = float(0.0).toVar();
+    for (let i = 0; i < uLampPositions.length; i++) {
+      lampSum.addAssign(evalLampStreak(uLampPositions[i]));
+    }
+
+    // Subtle sidewalk shopfront lantern spill near road edges (|x| approaching curbs)
+    const curbSpill = smoothstep(float(1.3), float(2.88), abs(wp.x))
+      .mul(float(0.55).add(sin(wp.z.mul(0.95)).mul(0.45)))
+      .mul(0.10);
+
+    // Distance fade keeps far fog clean
+    const camDist = length(cameraPosition.sub(wp));
+    const distFade = smoothstep(float(55.0), float(14.0), camDist);
+
+    const warmAmber = vec3(1.0, 0.72, 0.34).mul(min(lampSum.mul(0.82).add(curbSpill), float(0.34)));
+    const coolSkySheen = vec3(0.32, 0.48, 0.78).mul(fresnel).mul(0.03);
+    const wetMask = wetGate.mul(float(0.35).add(puddleMask.mul(0.65))).mul(distFade);
+    return warmAmber.add(coolSkySheen).mul(wetMask);
   })();
 
   return mat;
 }
 
-/** Nano Banana 3 weathered European limestone flagstone sidewalk material in pure TSL */
-function createSidewalkMaterial(textures: StreetTextures): THREE.MeshStandardNodeMaterial {
+/** Nano Banana 3 weathered European limestone flagstone sidewalk material in pure TSL with shared wetness & puddles */
+function createSidewalkMaterial(
+  textures: StreetTextures,
+  uCobbleWetness: TimeUniform
+): THREE.MeshStandardNodeMaterial {
   const mat = new THREE.MeshStandardNodeMaterial({
     color: new THREE.Color('#FFFFFF'),
     bumpMap: textures.sidewalkAlbedo,
     bumpScale: 0.018,
-    roughness: 0.80,
+    roughness: 1.0,
     metalness: 0.0
   });
 
@@ -338,9 +441,39 @@ function createSidewalkMaterial(textures: StreetTextures): THREE.MeshStandardNod
     const base = texture(textures.sidewalkAlbedo, uv()).rgb.mul(vec3(swTint.r, swTint.g, swTint.b));
     const broad = sin(positionWorld.z.mul(0.55).add(positionWorld.x.mul(0.4))).mul(0.5).add(0.5);
     const wallEdge = smoothstep(float(4.6), float(5.4), abs(positionWorld.x));
-    return base.mul(float(0.95).add(broad.mul(0.06))).mul(float(1.0).sub(wallEdge.mul(0.09)));
+    const dryCol = base.mul(float(0.95).add(broad.mul(0.06))).mul(float(1.0).sub(wallEdge.mul(0.09)));
+    return dryCol.mul(mix(float(1.0), float(0.62), uCobbleWetness));
   })();
 
+  mat.roughnessNode = Fn(() => {
+    const puddleMask = smoothstep(
+      float(0.38),
+      float(0.78),
+      sin(positionWorld.x.mul(1.45).sub(positionWorld.z.mul(0.44)))
+        .mul(cos(positionWorld.z.mul(0.33).add(positionWorld.x.mul(0.95))))
+        .mul(0.5)
+        .add(0.5)
+    );
+    const wetRough = mix(float(0.34), float(0.16), puddleMask);
+    return mix(float(0.80), wetRough, uCobbleWetness);
+  })();
+
+  return mat;
+}
+
+/** Weathered granite road curb material in pure TSL sharing wetness & puddle sheen */
+function createCurbMaterial(uCobbleWetness: TimeUniform): THREE.MeshStandardNodeMaterial {
+  const mat = new THREE.MeshStandardNodeMaterial({
+    color: new THREE.Color('#FFFFFF'),
+    roughness: 1.0,
+    metalness: 0.0
+  });
+  const baseCol = new THREE.Color('#B4ACA0');
+  mat.colorNode = Fn(() => vec3(baseCol.r, baseCol.g, baseCol.b).mul(mix(float(1.0), float(0.62), uCobbleWetness)))();
+  mat.roughnessNode = Fn(() => {
+    const puddleNoise = sin(positionWorld.z.mul(0.62).add(positionWorld.x.mul(1.2))).mul(0.5).add(0.5);
+    return mix(float(0.78), mix(float(0.32), float(0.16), smoothstep(float(0.35), float(0.78), puddleNoise)), uCobbleWetness);
+  })();
   return mat;
 }
 
@@ -380,7 +513,8 @@ function createTerracottaRoofMaterial(textures: StreetTextures): THREE.MeshStand
 /** Nano Banana 3 illustrated European townhouse facade material in pure TSL with OpenGL tangent-space normal relief */
 function createFacadeMaterial(
   albedoTex: THREE.Texture,
-  normalTex: THREE.Texture
+  normalTex: THREE.Texture,
+  uGameFx: TimeUniform
 ): THREE.MeshStandardNodeMaterial {
   const mat = new THREE.MeshStandardNodeMaterial({
     color: new THREE.Color('#FFFFFF'),
@@ -395,7 +529,11 @@ function createFacadeMaterial(
     const base = texture(albedoTex, uv()).rgb.mul(vec3(fTint.r, fTint.g, fTint.b));
     const fGroundAO = smoothstep(float(0.0), float(1.10), positionWorld.y);
     const fBroad = sin(positionWorld.z.mul(0.42).add(positionWorld.y.mul(0.32))).mul(0.5).add(0.5);
-    return base.mul(float(0.93).add(fGroundAO.mul(0.08))).mul(float(0.97).add(fBroad.mul(0.05)));
+    const col = base.mul(float(0.93).add(fGroundAO.mul(0.08))).mul(float(0.97).add(fBroad.mul(0.05))).toVar();
+    // In Game Mode (uGameFx = 1), softly cap bright cream facade highlights at ~0.76 so balconies never clip!
+    const peak = max(col.r, max(col.g, col.b));
+    const capped = col.mul(min(float(1.0), float(0.76).div(max(peak, float(0.001)))));
+    return mix(col, capped, uGameFx);
   })();
 
   return mat;
@@ -432,7 +570,10 @@ function createWovenAwningMaterial(
 /** Nano Banana 3 alpha-tested wind-swaying ivy & bougainvillea garland material in pure TSL (auto-shared by shadows & GTAO!) */
 function createVineGarlandMaterial(
   textures: StreetTextures,
-  uTime: TimeUniform
+  uTime: TimeUniform,
+  uRimTint: Vec3Uniform,
+  uRimStrength: TimeUniform,
+  uSunDir: Vec3Uniform
 ): THREE.MeshStandardNodeMaterial {
   const mat = new THREE.MeshStandardNodeMaterial({
     color: new THREE.Color('#FFFFFF'),
@@ -467,12 +608,13 @@ function createVineGarlandMaterial(
   mat.emissiveNode = Fn(() => {
     const texRgb = texture(textures.hangingVines, uv()).rgb;
     const vineToCam = normalize(cameraPosition.sub(positionWorld));
-    const vineBackLit = pow(max(dot(vineToCam, SUN_DIR_NODE.negate()), float(0.0)), float(2.4));
+    const vineBackLit = pow(max(dot(vineToCam, uSunDir.negate()), float(0.0)), float(2.4));
     const vineSkyLift = smoothstep(float(2.5), float(6.5), positionWorld.y);
     return texRgb
-      .mul(vec3(1.16, 0.96, 0.56))
+      .mul(uRimTint.mul(vec3(1.16, 1.1707, 1.0769)))
       .mul(float(0.045).add(vineBackLit.mul(0.26)))
-      .mul(float(0.55).add(vineSkyLift.mul(0.45)));
+      .mul(float(0.55).add(vineSkyLift.mul(0.45)))
+      .mul(uRimStrength);
   })();
 
   return mat;
@@ -490,14 +632,17 @@ function createShopWindowMaterial(windowTex: THREE.Texture): THREE.MeshPhysicalN
     metalness: 0.0,
     clearcoat: 1.0,
     clearcoatRoughness: 0.05,
-    reflectivity: 0.92
+    ior: 1.56
   });
 }
 
 /** Nano Banana 3 alpha-tested wind-swaying sunlit European tree foliage material in pure TSL (auto-shared by shadows & GTAO!) */
 function createTreeFoliageMaterial(
   textures: StreetTextures,
-  uTime: TimeUniform
+  uTime: TimeUniform,
+  uRimTint: Vec3Uniform,
+  uRimStrength: TimeUniform,
+  uSunDir: Vec3Uniform
 ): THREE.MeshStandardNodeMaterial {
   const mat = new THREE.MeshStandardNodeMaterial({
     color: new THREE.Color('#FFFFFF'),
@@ -543,12 +688,14 @@ function createTreeFoliageMaterial(
   mat.emissiveNode = Fn(() => {
     const texRgb = texture(textures.treeLeaves, uv()).rgb;
     const viewToCam = normalize(cameraPosition.sub(positionWorld));
-    const backLit = pow(max(dot(viewToCam, SUN_DIR_NODE.negate()), float(0.0)), float(2.6));
+    const backLit = pow(max(dot(viewToCam, uSunDir.negate()), float(0.0)), float(2.6));
     const crownTop = smoothstep(float(3.0), float(5.2), positionWorld.y);
+    // At baseline morning rimTint=(1.0, 0.82, 0.52), rimStrength=1.0 this reproduces exact (1.12, 1.02, 0.52)!
     return texRgb
-      .mul(vec3(1.12, 1.02, 0.52))
+      .mul(uRimTint.mul(vec3(1.12, 1.2439, 1.0)))
       .mul(float(0.045).add(backLit.mul(0.20)))
-      .mul(float(0.45).add(crownTop.mul(0.55)));
+      .mul(float(0.45).add(crownTop.mul(0.55)))
+      .mul(uRimStrength);
   })();
 
   return mat;
@@ -591,8 +738,17 @@ function createFlowerClusterMaterials(
   });
 }
 
-/** Nano Banana 3 painted morning sky panorama dome in pure TSL (`MeshBasicNodeMaterial`) */
-function createMorningSkyDome(textures: StreetTextures): THREE.Mesh {
+// Vec3Uniform moved above createCobblestoneMaterial
+
+/** Nano Banana 3 painted morning sky panorama dome in pure TSL (`MeshBasicNodeMaterial`) with dynamic theme tint & twinkling night stars */
+function createMorningSkyDome(
+  textures: StreetTextures,
+  uSkyTint: Vec3Uniform,
+  uSkyNight: TimeUniform,
+  uHorizonMistTint: Vec3Uniform,
+  uRainStrength: TimeUniform,
+  uTime: TimeUniform
+): THREE.Mesh {
   const geo = new THREE.SphereGeometry(260, 40, 28);
   // Disable mipmaps on sky dome texture so atan() azimuth wrap NEVER triggers coarsest-mip vertical seam!
   textures.morningSky.generateMipmaps = false;
@@ -618,17 +774,37 @@ function createMorningSkyDome(textures: StreetTextures): THREE.Mesh {
     const v = clamp(pow(elev, float(0.66)).mul(1.12), float(0.015), float(0.985));
 
     const painted = texture(textures.morningSky, vec2(u, v)).rgb;
-    const sky = painted.mul(1.26).toVar();
+    const sky = painted.mul(1.26).mul(uSkyTint).toVar();
 
-    // Smooth warm golden-hour apricot horizon mist matching FogExp2('#EFCAA2')
-    const horizonMist = vec3(0.98, 0.80, 0.58);
-    sky.assign(mix(horizonMist, sky, smoothstep(float(-0.04), float(0.11), d.y)));
+    // Smooth horizon mist matching active FogExp2 color (exact baseline apricot in morning!)
+    const horizonMist = mix(vec3(0.98, 0.80, 0.58), uHorizonMistTint, clamp(uSkyNight.mul(1.35), float(0.0), float(1.0)));
+    const mistBlend = mix(horizonMist, uHorizonMistTint, smoothstep(float(0.18), float(0.85), max(abs(uSkyTint.x.sub(1.0)), abs(uSkyTint.z.sub(1.0)))));
+    sky.assign(mix(mistBlend, sky, smoothstep(float(-0.04), float(0.11), d.y)));
 
-    // Dramatic low golden-hour morning sun glow halo & radiant solar corona synchronized with 23° sun!
+    // Low morning sun glow halo & solar corona (dims gracefully into softer moon glow at twilight/night!)
     const sunDot = max(dot(d, SUN_DIR_NODE), float(0.0)).toVar();
-    sky.addAssign(vec3(1.05, 0.72, 0.36).mul(pow(sunDot, float(5.5))).mul(0.52));
-    sky.addAssign(vec3(1.10, 0.88, 0.58).mul(pow(sunDot, float(36.0))).mul(0.95));
-    sky.addAssign(vec3(2.10, 1.75, 1.25).mul(smoothstep(float(0.9980), float(0.9995), sunDot)));
+    const daySunScale = mix(float(1.0), float(0.28), uSkyNight);
+    const haloCol = mix(vec3(1.05, 0.72, 0.36), vec3(0.66, 0.78, 1.15), uSkyNight);
+    const coronaCol = mix(vec3(1.10, 0.88, 0.58), vec3(0.82, 0.90, 1.25), uSkyNight);
+    sky.addAssign(haloCol.mul(uSkyTint).mul(pow(sunDot, float(5.5))).mul(0.52).mul(daySunScale));
+    sky.addAssign(coronaCol.mul(pow(sunDot, float(36.0))).mul(0.95).mul(daySunScale));
+    sky.addAssign(vec3(2.10, 1.75, 1.25).mul(mix(vec3(1.0), vec3(0.75, 0.85, 1.15), uSkyNight)).mul(smoothstep(float(0.9980), float(0.9995), sunDot)).mul(mix(float(1.0), float(0.55), uSkyNight)));
+
+    // Crisp isotropic round pinprick stars inside twilight & carnival night skies (damped in overcast rain!)
+    const starGrid = vec2(u.mul(620.0), elev.mul(110.0));
+    const cell = floor(starGrid);
+    const localF = fract(starGrid).sub(0.5);
+    const h = fract(sin(dot(cell, vec2(127.1, 311.7))).mul(43758.5453));
+    const h2 = fract(sin(dot(cell, vec2(269.5, 183.3))).mul(43758.5453));
+    const jitter = vec2(h.sub(0.5), h2.sub(0.5)).mul(0.62);
+    const starDist = length(localF.sub(jitter));
+    const isStar = smoothstep(float(0.955), float(0.992), h);
+    const twinkle = float(0.62).add(sin(uTime.mul(float(1.8).add(h2.mul(3.2))).add(h.mul(62.8))).mul(0.38));
+    const starDot = smoothstep(float(0.11), float(0.02), starDist).mul(isStar).mul(twinkle);
+    const starElevMask = smoothstep(float(0.06), float(0.18), d.y);
+    const cloudClear = float(1.0).sub(uRainStrength.mul(0.85));
+    const starTint = mix(vec3(0.90, 0.96, 1.24), vec3(1.22, 1.08, 0.84), h2);
+    sky.addAssign(starTint.mul(starDot).mul(starElevMask).mul(cloudClear).mul(uSkyNight).mul(1.35));
 
     return sky;
   })();
@@ -640,7 +816,11 @@ function createMorningSkyDome(textures: StreetTextures): THREE.Mesh {
 }
 
 /** Curved distant European hillside village & bell tower horizon backdrops in pure TSL */
-function createDistantSkylineGroup(textures: StreetTextures): THREE.Group {
+function createDistantSkylineGroup(
+  textures: StreetTextures,
+  uSkylineTint: Vec3Uniform,
+  uHorizonMistTint: Vec3Uniform
+): THREE.Group {
   const group = new THREE.Group();
   const radius = 95.0;
   const arcAngle = 1.02;
@@ -663,7 +843,10 @@ function createDistantSkylineGroup(textures: StreetTextures): THREE.Group {
       const sampleUv = vec2(float(1.0).sub(vUv.x), vUv.y);
       const tex = texture(textures.distantSkyline, sampleUv);
       const elevMist = mix(float(mistAmount + 0.12), float(mistAmount - 0.06), smoothstep(float(0.04), float(0.40), vUv.y));
-      return mix(tex.rgb.mul(1.12), mistVec.mul(1.14), clamp(elevMist, float(0.18), float(0.65)));
+      // When uSkylineTint == (1,1,1) keep exact approved morning mist; otherwise harmonize with theme fog & sky!
+      const themeDelta = clamp(max(abs(uSkylineTint.x.sub(1.0)), abs(uSkylineTint.z.sub(1.0))).mul(2.0), float(0.0), float(1.0));
+      const dynamicMist = mix(mistVec.mul(1.14), uHorizonMistTint.mul(1.08), themeDelta);
+      return mix(tex.rgb.mul(1.12).mul(uSkylineTint), dynamicMist, clamp(elevMist, float(0.18), float(0.65)));
     })();
 
     mat.opacityNode = Fn(() => {
@@ -726,7 +909,7 @@ interface FacadeStyleSpec {
 interface SharedStreetAssets {
   cobbleMat: THREE.MeshStandardNodeMaterial;
   sidewalkMat: THREE.MeshStandardNodeMaterial;
-  curbMat: THREE.MeshStandardMaterial;
+  curbMat: THREE.MeshStandardNodeMaterial;
   roofMat: THREE.MeshStandardNodeMaterial;
   terracottaMat: THREE.MeshStandardMaterial;
   ironMat: THREE.MeshStandardMaterial;
@@ -1057,7 +1240,7 @@ function buildFlowerBucket(assets: SharedStreetAssets, rng: SeededRNG): THREE.Gr
     card.rotation.order = 'YXZ';
     card.rotation.y = baseYaw + (i / 3) * Math.PI + rng.range(-0.12, 0.12);
     card.rotation.x = rng.range(-0.14, 0.14);
-    card.castShadow = true;
+    card.castShadow = false;
     card.receiveShadow = true;
     g.add(card);
   }
@@ -1108,7 +1291,7 @@ function buildWallLantern(assets: SharedStreetAssets): THREE.Group {
 
   const cap = new THREE.Mesh(new THREE.ConeGeometry(0.125, 0.11, 6), assets.ironMat);
   cap.position.set(0.24, 0.115, 0);
-  cap.castShadow = true;
+  cap.castShadow = false;
   g.add(cap);
 
   const finial = new THREE.Mesh(new THREE.SphereGeometry(0.022, 7, 6), assets.ironMat);
@@ -1213,7 +1396,7 @@ function buildPottedCitrusTree(assets: SharedStreetAssets, rng: SeededRNG): THRE
   for (const cg of cardGeos) cg.dispose();
   if (mergedCrown) {
     const crownMesh = new THREE.Mesh(mergedCrown, assets.foliageMat);
-    crownMesh.castShadow = true;
+    crownMesh.castShadow = false;
     crownMesh.receiveShadow = true;
     g.add(crownMesh);
   }
@@ -1228,7 +1411,7 @@ function buildPottedCitrusTree(assets: SharedStreetAssets, rng: SeededRNG): THRE
     const fruit = new THREE.Mesh(new THREE.SphereGeometry(0.036, 7, 6), fruitMat);
     fruit.scale.set(1.0, fruitMat === assets.citrusLemonMat ? 1.25 : 0.96, 1.0);
     fruit.position.set(Math.cos(fa) * fr, crownY + fy, Math.sin(fa) * fr);
-    fruit.castShadow = true;
+    fruit.castShadow = false;
     g.add(fruit);
   }
 
@@ -1629,7 +1812,7 @@ function buildTownhouse(
       for (const side of [-1, 1]) {
         const corbel = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.16, 0.12), assets.stoneTrimMat);
         corbel.position.set(0.19, -0.07, side * (balcW * 0.36));
-        corbel.castShadow = true;
+        corbel.castShadow = false;
         balc.add(corbel);
       }
 
@@ -1667,7 +1850,7 @@ function buildTownhouse(
       const planterW = Math.min(balcW * 0.82, 1.18);
       const planter = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.16, planterW), assets.terracottaMat);
       planter.position.set(0.52, railH - 0.08, 0);
-      planter.castShadow = true;
+      planter.castShadow = false;
       planter.receiveShadow = true;
       balc.add(planter);
 
@@ -1680,7 +1863,7 @@ function buildTownhouse(
       frontBouquet.rotation.y = Math.PI * 0.5;
       frontBouquet.rotation.x = 0.10;
       frontBouquet.position.set(0.61, railH + 0.02, 0);
-      frontBouquet.castShadow = true;
+      frontBouquet.castShadow = false;
       frontBouquet.receiveShadow = true;
       balc.add(frontBouquet);
 
@@ -1689,7 +1872,7 @@ function buildTownhouse(
       backBouquet.rotation.y = Math.PI * 0.5;
       backBouquet.rotation.x = -0.14;
       backBouquet.position.set(0.49, railH + 0.09, 0);
-      backBouquet.castShadow = true;
+      backBouquet.castShadow = false;
       balc.add(backBouquet);
 
       for (const side of [-1, 1]) {
@@ -1698,7 +1881,7 @@ function buildTownhouse(
         wing.rotation.y = Math.PI * 0.5 + side * 0.88;
         wing.rotation.x = 0.08;
         wing.position.set(0.56, railH + 0.03, side * (planterW * 0.36));
-        wing.castShadow = true;
+        wing.castShadow = false;
         balc.add(wing);
       }
 
@@ -1719,7 +1902,7 @@ function buildTownhouse(
     );
     vineBanner.rotation.y = Math.PI * 0.5;
     vineBanner.position.set(vineX, vineY, rng.range(-width * 0.10, width * 0.10));
-    vineBanner.castShadow = true;
+    vineBanner.castShadow = false;
     vineBanner.receiveShadow = true;
     g.add(vineBanner);
   }
@@ -1806,22 +1989,22 @@ function buildTownhouse(
     const awning = buildScallopedAwning(shopW, awningMat, assets.ironMat);
     g.add(awning);
 
-    // Nano Banana 3 gilded vintage wooden shop signboard (ONLY CAFÉ, BAKERY, FLOWERS — crisp 16:9 aspect!)
-    // Positioned cleanly in upper fascia frieze ABOVE awning sightline & BELOW 1st-floor stringcourse!
+    // Nano Banana 3 gilded vintage wooden shop signboard (1 wood backing merged into woodTrim + 1 front quad merged into signMat — eliminates 100+ draw calls!)
     const signMat = assets.signMats[shopKind];
     const signH = 0.58;
     const signW = Math.min(1.08, shopW * 0.48);
-    const signBoard = new THREE.Mesh(new THREE.BoxGeometry(0.08, signH, signW), [
-      signMat,
-      woodTrim,
-      woodTrim,
-      woodTrim,
-      woodTrim,
-      woodTrim
-    ]);
-    signBoard.position.set(0.24, 2.94, 0);
-    signBoard.castShadow = true;
-    g.add(signBoard);
+    const signBacking = new THREE.Mesh(new THREE.BoxGeometry(0.08, signH, signW), woodTrim);
+    signBacking.position.set(0.24, 2.94, 0);
+    signBacking.castShadow = false;
+    signBacking.receiveShadow = true;
+    g.add(signBacking);
+
+    const signFront = new THREE.Mesh(new THREE.PlaneGeometry(signW, signH), signMat);
+    signFront.rotation.y = Math.PI * 0.5;
+    signFront.position.set(0.282, 2.94, 0);
+    signFront.castShadow = false;
+    signFront.receiveShadow = true;
+    g.add(signFront);
 
     // Warm glowing wrought-iron wall lanterns mounted on the upper timber fascia flanking the gilded sign
     // (y=2.94 -> lantern spire bottom at 2.72m, 18cm cleanly ABOVE the awning header bar at y=2.54m — ZERO clipping!)
@@ -1885,7 +2068,11 @@ function buildTownhouse(
 }
 
 /** Build one complete 18m street tile (crowned cobblestones, sidewalks, curbs, 6 houses, trees, lamps) */
-function buildStreetTile(tileSeed: number, assets: SharedStreetAssets): THREE.Group {
+function buildStreetTile(
+  tileSeed: number,
+  assets: SharedStreetAssets,
+  overheadGarlandsOut: THREE.Group[]
+): THREE.Group {
   const rng = new SeededRNG(tileSeed * 7919 + 4211);
   const tile = new THREE.Group();
 
@@ -1979,7 +2166,12 @@ function buildStreetTile(tileSeed: number, assets: SharedStreetAssets): THREE.Gr
   treeB.position.set(lampSide * (ROAD_HALF_WIDTH + 1.05), 0.13, 4.8);
   tile.add(treeB);
 
+  // Batch all single-material meshes in the tile by material & shadow flags!
+  // TSL positionNode wind sway is automatically inherited by shadow & GTAO pre-pass (zero customDepthMaterial hacks!).
+  const batched = batchTileMeshes(tile);
+
   // 5. High overhead flowering European street garlands spanning opposite 3rd-storey facades on 3 curated tiles!
+  // Kept as a batched sub-group so Game Mode hides Stage 1 garlands cleanly when districtIndex !== 0 (S2/S3/S4)!
   // Verified mathematically clear of BOTH 14s (z in [38,46.2]) & 30s (z in [57.5,68.0]) crane camera descents:
   //   tile 0 -> local z=-4.2 (world -4.2m: romantic background frame for opening & close-up)
   //   tile 2 -> local z=-3.0 (world +33.0m: behind crane frog, romantic background frame for hero wave)
@@ -1992,12 +2184,12 @@ function buildStreetTile(tileSeed: number, assets: SharedStreetAssets): THREE.Gr
   if (overheadGarlandZ[tileSeed] !== undefined) {
     const garland = buildOverheadStreetGarland(assets, rng);
     garland.position.set(0, 0.125, overheadGarlandZ[tileSeed]);
-    tile.add(garland);
+    const batchedGarland = batchTileMeshes(garland);
+    batched.add(batchedGarland);
+    overheadGarlandsOut.push(batchedGarland);
   }
 
-  // Batch all single-material meshes in the tile by material & shadow flags!
-  // TSL positionNode wind sway is automatically inherited by shadow & GTAO pre-pass (zero customDepthMaterial hacks!).
-  return batchTileMeshes(tile);
+  return batched;
 }
 
 function batchTileMeshes(tile: THREE.Group): THREE.Group {
@@ -2029,11 +2221,14 @@ function batchTileMeshes(tile: THREE.Group): THREE.Group {
       id = nextMatId++;
       matIds.set(mat, id);
     }
-    const key = `${id}_${mesh.castShadow ? 1 : 0}_${mesh.receiveShadow ? 1 : 0}`;
+    // Bucket by material + castShadow (OR-merge receiveShadow so architectural trim doesn't split into 4 buckets!)
+    const key = `${id}_${mesh.castShadow ? 1 : 0}`;
     let bucket = buckets.get(key);
     if (!bucket) {
       bucket = { mat, castShadow: mesh.castShadow, receiveShadow: mesh.receiveShadow, geos: [] };
       buckets.set(key, bucket);
+    } else if (mesh.receiveShadow) {
+      bucket.receiveShadow = true;
     }
 
     const g = mesh.geometry.index ? mesh.geometry.toNonIndexed() : mesh.geometry.clone();
@@ -2164,11 +2359,27 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
   const root = new THREE.Group();
   const uTime = uniform(0.0);
   const uFocusZ = uniform(0.0);
+  const uGameFx = uniform(0.0);
+  // Pure TSL theme uniforms (baseline exact morning look -> ZERO pipeline recompiles across district swaps!)
+  const uSkyTint = createVec3Uniform(1.0, 1.0, 1.0);
+  const uSkyNight = uniform(0.0);
+  const uSkylineTint = createVec3Uniform(1.0, 1.0, 1.0);
+  const uHorizonMistTint = createVec3Uniform(0.98, 0.8, 0.58);
+  const uSunBeamTint = createVec3Uniform(1.0, 1.0, 1.0);
+  const uSunBeamStrength = uniform(1.0);
+  const uCobbleWetness = uniform(0.0);
+  const uRainStrength = uniform(0.0);
+  const uRimTint = createVec3Uniform(1.0, 0.82, 0.52);
+  const uRimStrength = uniform(1.0);
+  const uSunDir = createVec3Uniform(SUN_DIRECTION.x, SUN_DIRECTION.y, SUN_DIRECTION.z);
+  // 8 real nearby streetlamp world positions (tiles c..c+3, refreshed ONLY when centerTileIdx changes!)
+  const uLampPositions: Vec3Uniform[] = Array.from({ length: 8 }, () => createVec3Uniform(3.83, 4.15, 5.5));
+  const fogScratchColor = new THREE.Color('#EFCAA2');
   const textures = loadStreetTextures();
 
-  const foliageMat = createTreeFoliageMaterial(textures, uTime);
+  const foliageMat = createTreeFoliageMaterial(textures, uTime, uRimTint, uRimStrength, uSunDir);
   const flowerClusterMats = createFlowerClusterMaterials(textures, uTime);
-  const vineGarlandMat = createVineGarlandMaterial(textures, uTime);
+  const vineGarlandMat = createVineGarlandMaterial(textures, uTime, uRimTint, uRimStrength, uSunDir);
 
   // Shared muted weathered European limestone-plaster return wall material matching all 4 facades' stone quoins
   // (eliminates bright saturated yellow/teal vertical slivers at townhouse junctions!)
@@ -2178,7 +2389,7 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
   const facadeStyles: FacadeStyleSpec[] = [
     {
       id: 'peach',
-      facadeMat: createFacadeMaterial(textures.facadePeach, textures.facadePeachNormal),
+      facadeMat: createFacadeMaterial(textures.facadePeach, textures.facadePeachNormal, uGameFx),
       sideStuccoMat: weatheredReturnMat,
       v1: 0.318,
       v2: 0.622,
@@ -2192,7 +2403,7 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
     },
     {
       id: 'yellow',
-      facadeMat: createFacadeMaterial(textures.facadeYellow, textures.facadeYellowNormal),
+      facadeMat: createFacadeMaterial(textures.facadeYellow, textures.facadeYellowNormal, uGameFx),
       sideStuccoMat: weatheredReturnMat,
       v1: 0.319,
       v2: 0.618,
@@ -2206,7 +2417,7 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
     },
     {
       id: 'blue',
-      facadeMat: createFacadeMaterial(textures.facadeBlue, textures.facadeBlueNormal),
+      facadeMat: createFacadeMaterial(textures.facadeBlue, textures.facadeBlueNormal, uGameFx),
       sideStuccoMat: weatheredReturnMat,
       v1: 0.328,
       v2: 0.632,
@@ -2220,7 +2431,7 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
     },
     {
       id: 'mint',
-      facadeMat: createFacadeMaterial(textures.facadeMint, textures.facadeMintNormal),
+      facadeMat: createFacadeMaterial(textures.facadeMint, textures.facadeMintNormal, uGameFx),
       sideStuccoMat: weatheredReturnMat,
       v1: 0.332,
       v2: 0.603,
@@ -2236,9 +2447,9 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
 
   // Shared materials upgraded with Nano Banana 3 illustrated architecture, woven awnings & botanical garlands
   const assets: SharedStreetAssets = {
-    cobbleMat: createCobblestoneMaterial(textures),
-    sidewalkMat: createSidewalkMaterial(textures),
-    curbMat: new THREE.MeshStandardMaterial({ color: '#B4ACA0', roughness: 0.78, metalness: 0.0 }),
+    cobbleMat: createCobblestoneMaterial(textures, uCobbleWetness, uTime, uRainStrength, uLampPositions),
+    sidewalkMat: createSidewalkMaterial(textures, uCobbleWetness),
+    curbMat: createCurbMaterial(uCobbleWetness),
     roofMat: createTerracottaRoofMaterial(textures),
     terracottaMat: new THREE.MeshStandardMaterial({ color: '#C46442', roughness: 0.76, metalness: 0.0 }),
     ironMat: new THREE.MeshStandardMaterial({ color: '#242A30', roughness: 0.42, metalness: 0.88 }),
@@ -2254,7 +2465,7 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
       roughness: 0.08,
       metalness: 0.0,
       clearcoat: 1.0,
-      reflectivity: 0.9
+      ior: 1.56
     }),
     shopWindowMats: {
       'CAFÉ': createShopWindowMaterial(textures.windowCafe),
@@ -2308,23 +2519,26 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
   };
 
   // Painted Morning Sky Panorama Dome + Distant European Hillside Skyline Backdrop (follow focusZ!)
-  const skyDome = createMorningSkyDome(textures);
+  const skyDome = createMorningSkyDome(textures, uSkyTint, uSkyNight, uHorizonMistTint, uRainStrength, uTime);
   root.add(skyDome);
-  const distantSkyline = createDistantSkylineGroup(textures);
+  const distantSkyline = createDistantSkylineGroup(textures, uSkylineTint, uHorizonMistTint);
   root.add(distantSkyline);
 
   // Build 11 unique street tiles (-4 behind .. +6 ahead = ~110m ahead) so building shadows reach seamlessly into the morning mist!
   const TILE_COUNT = 11;
   const tiles: THREE.Group[] = [];
+  const overheadGarlands: THREE.Group[] = [];
   for (let i = 0; i < TILE_COUNT; i++) {
-    const tile = buildStreetTile(i, assets);
+    const tile = buildStreetTile(i, assets, overheadGarlands);
     tiles.push(tile);
     root.add(tile);
   }
   assets.leafCardGeo.dispose();
   assets.terracottaPotGeo.dispose();
 
-  // --- FLOCK OF PIGEONS (flutter up dramatically as the frog rides past at t = 8-9.5s!) ---
+  // --- FLOCK OF PIGEONS (Cinema-only scripted pigeons; hidden during Game Mode so gameplay pigeons never duplicate!) ---
+  const pigeonRoot = new THREE.Group();
+  root.add(pigeonRoot);
   const pigeonBodyMat = new THREE.MeshStandardMaterial({ color: '#7D8794', roughness: 0.62 });
   const pigeonNeckMat = new THREE.MeshPhysicalMaterial({
     color: '#3B6E5C',
@@ -2369,7 +2583,7 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
 
   for (const sp of pigeonSpecs) {
     const pm = createPigeonMesh(pigeonBodyMat, pigeonNeckMat, pigeonWingMat, pigeonBeakMat);
-    root.add(pm.group);
+    pigeonRoot.add(pm.group);
     pigeons.push({
       ...pm,
       startX: sp.dx,
@@ -2406,13 +2620,13 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
     mat.positionNode = Fn(() => {
       const anchorWorld = modelWorldMatrix.mul(vec4(0.0, 0.0, 0.0, 1.0)).xyz;
       const toCam = normalize(cameraPosition.sub(anchorWorld));
-      const rawSide = cross(SUN_DIR_NODE, toCam).toVar();
+      const rawSide = cross(uSunDir, toCam).toVar();
       const sideLen = length(rawSide);
-      const fallbackSide = normalize(cross(SUN_DIR_NODE, vec3(0.0, 1.0, 0.0)));
+      const fallbackSide = normalize(cross(uSunDir, vec3(0.0, 1.0, 0.0)));
       const sideAxis = select(sideLen.greaterThan(0.06), rawSide.div(max(sideLen, float(1e-5))), fallbackSide);
       const width = mix(float(widthBot), float(widthTop), uv().y);
       // Local beam transforms are pure translation -> world offset == local vertex position!
-      return SUN_DIR_NODE.mul(positionLocal.y.mul(lengthVal)).add(sideAxis.mul(positionLocal.x.mul(width)));
+      return uSunDir.mul(positionLocal.y.mul(lengthVal)).add(sideAxis.mul(positionLocal.x.mul(width)));
     })();
 
     const computeBeamAlpha = Fn(() => {
@@ -2432,7 +2646,7 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
       const streak = float(0.42).add(
         pow(sin(vUv.x.mul(15.70796).add(seedVal * 6.283).add(uTime.mul(0.10))).mul(0.5).add(0.5), float(1.35)).mul(0.58)
       );
-      const sunAlign = max(dot(viewRay, SUN_DIR_NODE), float(0.0));
+      const sunAlign = max(dot(viewRay, uSunDir), float(0.0));
       const mieBoost = float(0.98).add(pow(sunAlign, float(2.2)).mul(0.34));
       return across
         .mul(along)
@@ -2448,9 +2662,9 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
     const alphaVar = computeBeamAlpha();
     mat.colorNode = Fn(() => {
       const warmGold = mix(vec3(1.18, 0.80, 0.32), vec3(1.28, 0.96, 0.52), uv().y);
-      return warmGold.mul(alphaVar);
+      return warmGold.mul(uSunBeamTint).mul(alphaVar).mul(uSunBeamStrength);
     })();
-    mat.opacityNode = alphaVar;
+    mat.opacityNode = alphaVar.mul(uSunBeamStrength);
 
     return mat;
   };
@@ -2463,6 +2677,7 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
     { dz: 7.8, x: -0.55, y: 5.2, wTop: 1.20, wBot: 2.75, len: 17.5, seed: 0.93, intensity: 0.36 }
   ];
   const shaftMats = shaftPattern.map((sp) => makeBeamMat(sp.wTop, sp.wBot, sp.len, sp.seed, sp.intensity));
+  const beamMeshes: THREE.Mesh[] = [];
 
   for (let tileOff = -3; tileOff <= 2; tileOff++) {
     const baseZ = tileOff * TILE_LENGTH;
@@ -2473,6 +2688,7 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
       beam.frustumCulled = false;
       beam.renderOrder = 2;
       sunbeamGroup.add(beam);
+      beamMeshes.push(beam);
     }
   }
   root.add(sunbeamGroup);
@@ -2646,63 +2862,341 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
   if (leavesMesh.instanceColor) leavesMesh.instanceColor.needsUpdate = true;
   root.add(leavesMesh);
 
-  const dummyObj = new THREE.Object3D();
+  // --- PRE-ALLOCATED FALLING SILVER RAIN STREAKS (750 GPU-wrapped slender streaks in 2 depth layers, hidden when dry!) ---
+  const RAIN_COUNT = 750;
+  const RAIN_NEAR_COUNT = 420;
+  const rainRng = new SeededRNG(44201);
+  const rainSeedData = new Float32Array(RAIN_COUNT * 4);
+  const rainLayerData = new Float32Array(RAIN_COUNT * 4);
+  for (let i = 0; i < RAIN_COUNT; i++) {
+    const i4 = i * 4;
+    const isFarLayer = i >= RAIN_NEAR_COUNT;
+    if (!isFarLayer) {
+      rainSeedData[i4] = rainRng.range(-4.6, 4.6);       // x0
+      rainSeedData[i4 + 1] = rainRng.range(0.0, 12.0);   // yPhase
+      rainSeedData[i4 + 2] = rainRng.range(-8.0, 24.0);  // z0
+      rainSeedData[i4 + 3] = rainRng.range(12.2, 16.8);  // fallSpeed
+      rainLayerData[i4] = 32.0;                          // zSpan
+      rainLayerData[i4 + 1] = -8.0;                      // zMinOff
+      rainLayerData[i4 + 2] = rainRng.range(0.85, 1.08); // lenScale
+      rainLayerData[i4 + 3] = 0.36;                      // alphaScale
+    } else {
+      rainSeedData[i4] = rainRng.range(-5.8, 5.8);       // x0 (broader atmospheric depth layer)
+      rainSeedData[i4 + 1] = rainRng.range(0.0, 14.0);   // yPhase
+      rainSeedData[i4 + 2] = rainRng.range(8.0, 44.0);   // z0
+      rainSeedData[i4 + 3] = rainRng.range(10.0, 13.8);  // fallSpeed
+      rainLayerData[i4] = 36.0;                          // zSpan
+      rainLayerData[i4 + 1] = 8.0;                       // zMinOff
+      rainLayerData[i4 + 2] = rainRng.range(1.12, 1.42); // lenScale
+      rainLayerData[i4 + 3] = 0.25;                      // alphaScale
+    }
+  }
+  // Slender delicate 4-sided diamond prism so rain reads crisply from all angles without laser-beam glare!
+  const rainGeo = new THREE.CylinderGeometry(0.0020, 0.0044, 0.68, 4);
+  const rainSeedAttr = new THREE.InstancedBufferAttribute(rainSeedData, 4);
+  const rainLayerAttr = new THREE.InstancedBufferAttribute(rainLayerData, 4);
+  rainGeo.setAttribute('aRainSeed', rainSeedAttr);
+  rainGeo.setAttribute('aRainLayer', rainLayerAttr);
+  const rainSeedNode = instancedBufferAttribute(rainSeedAttr) as unknown as ReturnType<typeof vec4>;
+  const rainLayerNode = instancedBufferAttribute(rainLayerAttr) as unknown as ReturnType<typeof vec4>;
 
-  function update(t: number, focusZ: number, renderer?: THREE.WebGPURenderer): void {
+  const rainMat = new THREE.MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    fog: false
+  });
+  rainMat.positionNode = Fn(() => {
+    const lp = positionLocal.toVar();
+    const xBase = rainSeedNode.x;
+    const yPhase = rainSeedNode.y;
+    const zBase = rainSeedNode.z;
+    const speed = rainSeedNode.w;
+    const zSpan = rainLayerNode.x;
+    const zMinOff = rainLayerNode.y;
+    const lenScale = rainLayerNode.z;
+
+    const fallSpan = float(12.5);
+    const curY = fallSpan.sub(fract(yPhase.div(fallSpan).add(uTime.mul(speed).div(fallSpan))).mul(fallSpan));
+    const minZ = uFocusZ.add(zMinOff);
+    const relZ = zBase.sub(minZ);
+    const curZ = relZ.sub(floor(relZ.div(zSpan)).mul(zSpan)).add(minZ);
+
+    const scaledY = lp.y.mul(lenScale);
+    // Subtle wind-slanted rain angle toward -X
+    const slantX = scaledY.mul(0.09);
+    return vec3(lp.x.add(xBase).add(slantX), scaledY.add(curY), lp.z.add(curZ));
+  })();
+  rainMat.colorNode = Fn(() => {
+    const vFade = smoothstep(float(0.0), float(0.25), uv().y).mul(smoothstep(float(1.0), float(0.68), uv().y));
+    const nearCamFade = smoothstep(float(2.4), float(5.8), length(positionWorld.sub(cameraPosition)));
+    return vec3(0.76, 0.88, 1.12).mul(vFade).mul(nearCamFade).mul(uRainStrength).mul(rainLayerNode.w);
+  })();
+  rainMat.opacityNode = Fn(() => {
+    const vFade = smoothstep(float(0.0), float(0.25), uv().y).mul(smoothstep(float(1.0), float(0.68), uv().y));
+    const nearCamFade = smoothstep(float(2.4), float(5.8), length(positionWorld.sub(cameraPosition)));
+    return vFade.mul(nearCamFade).mul(uRainStrength).mul(rainLayerNode.w);
+  })();
+
+  const rainMesh = new THREE.InstancedMesh(rainGeo, rainMat, RAIN_COUNT);
+  rainMesh.frustumCulled = false;
+  rainMesh.visible = false;
+  rainMesh.renderOrder = 3;
+  const identMat = new THREE.Matrix4();
+  for (let i = 0; i < RAIN_COUNT; i++) {
+    rainMesh.setMatrixAt(i, identMat);
+  }
+  rainMesh.instanceMatrix.needsUpdate = true;
+  root.add(rainMesh);
+
+  // --- 96 INSTANCED COBBLESTONE RAIN SPLASH RINGS (pure GPU/TSL 0.02->0.16m over 0.45s, hidden when dry!) ---
+  const SPLASH_COUNT = 96;
+  const splashRng = new SeededRNG(44991);
+  const splashSeedData = new Float32Array(SPLASH_COUNT * 4);
+  for (let i = 0; i < SPLASH_COUNT; i++) {
+    const i4 = i * 4;
+    splashSeedData[i4] = splashRng.range(-2.75, 2.75);    // x0
+    splashSeedData[i4 + 1] = splashRng.range(-2.0, 30.0); // z0
+    splashSeedData[i4 + 2] = splashRng.range(0.0, 1.0);   // phaseOffset
+    splashSeedData[i4 + 3] = splashRng.range(0.0, 100.0); // jitterSeed
+  }
+  const splashGeo = new THREE.RingGeometry(0.66, 1.0, 14);
+  splashGeo.rotateX(-Math.PI * 0.5);
+  const splashSeedAttr = new THREE.InstancedBufferAttribute(splashSeedData, 4);
+  splashGeo.setAttribute('aSplashSeed', splashSeedAttr);
+  const splashSeedNode = instancedBufferAttribute(splashSeedAttr) as unknown as ReturnType<typeof vec4>;
+
+  const splashMat = new THREE.MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    fog: false
+  });
+  splashMat.positionNode = Fn(() => {
+    const ph = splashSeedNode.z;
+    const jSeed = splashSeedNode.w;
+    const tCycle = uTime.div(0.45).add(ph);
+    const cycleIdx = floor(tCycle);
+    const life = fract(tCycle);
+
+    // Deterministic per-cycle splash dance across cobblestone lanes
+    const hx = fract(sin(cycleIdx.mul(127.1).add(jSeed.mul(311.7))).mul(43758.5453));
+    const hz = fract(sin(cycleIdx.mul(269.5).add(jSeed.mul(183.3))).mul(43758.5453));
+    const cx = mix(float(-2.76), float(2.76), hx);
+    const zSpan = float(32.0);
+    const minZ = uFocusZ.sub(2.0);
+    const rawZ = splashSeedNode.y.add(hz.mul(9.0));
+    const relZ = rawZ.sub(minZ);
+    const cz = relZ.sub(floor(relZ.div(zSpan)).mul(zSpan)).add(minZ);
+
+    // Hug exact crowned cobblestone surface
+    const crownN = cx.div(ROAD_HALF_WIDTH);
+    const cy = crownN.mul(crownN).mul(-0.025).add(0.008);
+    const radius = mix(float(0.02), float(0.16), life);
+    return vec3(cx.add(positionLocal.x.mul(radius)), cy, cz.add(positionLocal.z.mul(radius)));
+  })();
+  splashMat.colorNode = Fn(() => {
+    const life = fract(uTime.div(0.45).add(splashSeedNode.z));
+    const env = smoothstep(float(0.0), float(0.12), life).mul(float(1.0).sub(smoothstep(float(0.32), float(1.0), life)));
+    const camFade = smoothstep(float(1.8), float(4.6), length(positionWorld.sub(cameraPosition)));
+    return vec3(0.84, 0.92, 1.10).mul(env).mul(camFade).mul(uRainStrength).mul(0.54);
+  })();
+  splashMat.opacityNode = Fn(() => {
+    const life = fract(uTime.div(0.45).add(splashSeedNode.z));
+    const env = smoothstep(float(0.0), float(0.12), life).mul(float(1.0).sub(smoothstep(float(0.32), float(1.0), life)));
+    const camFade = smoothstep(float(1.8), float(4.6), length(positionWorld.sub(cameraPosition)));
+    return env.mul(camFade).mul(uRainStrength).mul(0.52);
+  })();
+
+  const splashMesh = new THREE.InstancedMesh(splashGeo, splashMat, SPLASH_COUNT);
+  splashMesh.frustumCulled = false;
+  splashMesh.visible = false;
+  splashMesh.renderOrder = 3;
+  for (let i = 0; i < SPLASH_COUNT; i++) {
+    splashMesh.setMatrixAt(i, identMat);
+  }
+  splashMesh.instanceMatrix.needsUpdate = true;
+  root.add(splashMesh);
+
+  let currentRainStrength = 0.0;
+  let currentDistrictIndex: 0 | 1 | 2 | 3 = 0;
+  let gameplayMode = false;
+
+  // Baseline Cinema highlight colors vs Game-mode highlight-capped colors (~0.76 ceiling to prevent specular/bloom clipping!)
+  const cinemaCreamTrim = new THREE.Color('#F3E8D4');
+  const gameCreamTrim = new THREE.Color('#CEC3AF');
+  const cinemaStoneTrim = new THREE.Color('#D8CEBF');
+  const gameStoneTrim = new THREE.Color('#BEB4A5');
+  const cinemaTableCloth = new THREE.Color('#FAF4E6');
+  const gameTableCloth = new THREE.Color('#CDC6B6');
+  const cinemaCup = new THREE.Color('#FFFFFF');
+  const gameCup = new THREE.Color('#CECECA');
+
+  function syncOverheadGarlandVisibility(): void {
+    const showGarlands = !gameplayMode || currentDistrictIndex === 0;
+    for (let i = 0; i < overheadGarlands.length; i++) {
+      overheadGarlands[i].visible = showGarlands;
+    }
+  }
+
+  function setGameplayMode(isGame: boolean): void {
+    if (gameplayMode === isGame) return;
+    gameplayMode = isGame;
+    uGameFx.value = isGame ? 1.0 : 0.0;
+    pigeonRoot.visible = !isGame;
+    assets.creamTrimMat.color.copy(isGame ? gameCreamTrim : cinemaCreamTrim);
+    assets.stoneTrimMat.color.copy(isGame ? gameStoneTrim : cinemaStoneTrim);
+    assets.tableClothMat.color.copy(isGame ? gameTableCloth : cinemaTableCloth);
+    assets.cupMat.color.copy(isGame ? gameCup : cinemaCup);
+    syncOverheadGarlandVisibility();
+  }
+
+  function setTheme(theme: LevelThemeConfig): void {
+    const [sx, sy, sz] = theme.skyTint;
+    uSkyTint.value.set(sx, sy, sz);
+
+    // Twinkling stars emerge smoothly as sky darkens into twilight & carnival night
+    const skyLuma = sx * 0.2126 + sy * 0.7152 + sz * 0.0722;
+    const night = Math.max(0, Math.min(1, (0.76 - skyLuma) / 0.44));
+    uSkyNight.value = night * night * (3 - 2 * night);
+
+    uSkylineTint.value.set(
+      Math.max(0.18, sx * 0.92 + 0.08),
+      Math.max(0.20, sy * 0.92 + 0.08),
+      Math.max(0.28, sz * 0.92 + 0.08)
+    );
+    fogScratchColor.set(theme.fogColor);
+    uHorizonMistTint.value.set(fogScratchColor.r, fogScratchColor.g, fogScratchColor.b);
+
+    uSunBeamTint.value.set(theme.sunBeamTint[0], theme.sunBeamTint[1], theme.sunBeamTint[2]);
+    // Fade harsh daylight shafts during heavy rain and soften to delicate moonlight beams at night
+    const rainFade = 1.0 - Math.max(0, Math.min(1, theme.rainStrength)) * 0.78;
+    const nightFade = 1.0 - uSkyNight.value * 0.68;
+    uSunBeamStrength.value = Math.max(0.12, rainFade * nightFade);
+    sunbeamGroup.visible = uSunBeamStrength.value > 0.08;
+
+    uCobbleWetness.value = Math.max(0, Math.min(1, theme.cobbleWetness));
+
+    // Per-district foliage & vine rim lighting + sun direction (eliminates orange-frosted foliage in Stage 3 & 4!)
+    if (theme.rimTint) {
+      uRimTint.value.set(theme.rimTint[0], theme.rimTint[1], theme.rimTint[2]);
+    } else {
+      uRimTint.value.set(1.0, 0.82, 0.52);
+    }
+    uRimStrength.value = typeof theme.rimStrength === 'number' ? Math.max(0, Math.min(1.5, theme.rimStrength)) : 1.0;
+    if (theme.sunDirection) {
+      uSunDir.value.set(theme.sunDirection[0], theme.sunDirection[1], theme.sunDirection[2]);
+    } else {
+      uSunDir.value.copy(SUN_DIRECTION);
+    }
+
+    const nextDistrict = theme.districtIndex ?? 0;
+    if (nextDistrict !== currentDistrictIndex) {
+      currentDistrictIndex = nextDistrict;
+      syncOverheadGarlandVisibility();
+    }
+
+    // Scale glowing practicals so sunset, rainy twilight & carnival night glow warmly like a Pixar film!
+    const lb = Math.max(0.5, theme.lanternBoost);
+    assets.lampGlowMat.emissiveIntensity = 1.15 * lb;
+    assets.wallLanternGlowMat.emissiveIntensity = 2.10 * lb;
+    const shopGlow = 0.32 * (1.0 + (lb - 1.0) * 0.62);
+    assets.shopWindowMats['CAFÉ'].emissiveIntensity = shopGlow;
+    assets.shopWindowMats['BAKERY'].emissiveIntensity = shopGlow;
+    assets.shopWindowMats['FLOWERS'].emissiveIntensity = shopGlow;
+
+    currentRainStrength = Math.max(0, Math.min(1, theme.rainStrength));
+    uRainStrength.value = currentRainStrength;
+    rainMesh.visible = currentRainStrength > 0.05;
+    splashMesh.visible = currentRainStrength > 0.1;
+  }
+
+  const dummyObj = new THREE.Object3D();
+  let lastCenterTileIdx = Number.NaN;
+  let lastBeamSnapZ = Number.NaN;
+
+  function update(t: number, focusZ: number, renderer?: THREE.WebGPURenderer, camPos?: THREE.Vector3): void {
     uTime.value = t;
     uFocusZ.value = focusZ;
     skyDome.position.set(0, 0, focusZ);
     distantSkyline.position.set(0, 0, focusZ);
 
-    // 1. Recycle street tiles endlessly around focusZ (-4 behind .. +6 ahead so far rooftops stay in shadow frustum)!
+    // 1. Recycle street tiles & refresh 8 real nearby streetlamp world positions ONLY when centerTileIdx changes!
     const centerTileIdx = Math.floor(focusZ / TILE_LENGTH);
-    for (let offset = -4; offset <= 6; offset++) {
-      const worldTileIdx = centerTileIdx + offset;
-      const poolIdx = ((worldTileIdx % TILE_COUNT) + TILE_COUNT) % TILE_COUNT;
-      tiles[poolIdx].position.z = worldTileIdx * TILE_LENGTH;
+    if (centerTileIdx !== lastCenterTileIdx) {
+      lastCenterTileIdx = centerTileIdx;
+      for (let offset = -4; offset <= 6; offset++) {
+        const worldTileIdx = centerTileIdx + offset;
+        const poolIdx = ((worldTileIdx % TILE_COUNT) + TILE_COUNT) % TILE_COUNT;
+        tiles[poolIdx].position.z = worldTileIdx * TILE_LENGTH;
+      }
+      // Populate exact world lantern-glass coordinates (y = 0.13 + 4.02 = 4.15) for tiles c..c+3!
+      const lampOffsetX = ROAD_HALF_WIDTH + 0.88;
+      let li = 0;
+      for (let off = 0; off < 4; off++) {
+        const worldTileIdx = centerTileIdx + off;
+        const poolIdx = ((worldTileIdx % TILE_COUNT) + TILE_COUNT) % TILE_COUNT;
+        const lampSide = poolIdx % 2 === 0 ? 1 : -1;
+        const tileZ = worldTileIdx * TILE_LENGTH;
+        uLampPositions[li++].value.set(lampSide * lampOffsetX, 4.15, tileZ - 3.5);
+        uLampPositions[li++].value.set(-lampSide * lampOffsetX, 4.15, tileZ + 5.5);
+      }
     }
 
-    // 2. Keep sunbeams anchored on exact TILE_LENGTH (18m) cadence so shafts stay fixed to rooftops with ZERO pops!
-    const beamSnapZ = Math.floor(focusZ / TILE_LENGTH) * TILE_LENGTH;
-    sunbeamGroup.position.z = beamSnapZ;
+    // 2. Keep sunbeams anchored on exact TILE_LENGTH (18m) cadence & cull shafts beyond 46m from focusZ!
+    const beamSnapZ = centerTileIdx * TILE_LENGTH;
+    if (beamSnapZ !== lastBeamSnapZ) {
+      lastBeamSnapZ = beamSnapZ;
+      sunbeamGroup.position.z = beamSnapZ;
+    }
+    if (sunbeamGroup.visible) {
+      for (let i = 0; i < beamMeshes.length; i++) {
+        const bm = beamMeshes[i];
+        bm.visible = Math.abs(beamSnapZ + bm.position.z - focusZ) <= 46.0;
+      }
+    }
 
-    // 3. Update animated street pigeons (pecking -> bursting upward in spiral flight at t=8-9.5s!)
-    for (const p of pigeons) {
-      const ft = t - p.takeoffTime;
-      if (ft <= 0) {
-        // Perched & charmingly pecking/strutting on the cobblestones
-        const peck = Math.max(0, Math.sin(t * 3.8 + p.phase) - 0.55) * 2.2;
-        const step = Math.sin(t * 2.2 + p.phase) * 0.08;
-        p.group.position.set(p.startX + Math.sin(p.startYaw) * step, 0.0, p.startZ + Math.cos(p.startYaw) * step);
-        p.group.rotation.set(0, p.startYaw + Math.sin(t * 0.8 + p.phase) * 0.25, 0);
-        p.head.rotation.x = peck * 0.65;
-        // Wings neatly folded tight against body
-        p.leftWing.rotation.set(0, -0.15, -1.25);
-        p.rightWing.rotation.set(0, 0.15, 1.25);
-        p.group.visible = true;
-      } else {
-        // Spiraling upward takeoff flight across the sunlit street!
-        const easeLift = smoothstepJS(0, 0.35, ft);
-        const arcX = p.startX + p.flyDirX * ft + Math.sin(ft * 2.4 + p.phase) * 0.65 * easeLift;
-        const arcY = 0.05 + p.climbRate * Math.pow(ft, 1.08) + 0.35 * Math.sin(ft * 3.1 + p.phase);
-        const arcZ = p.startZ + p.flySpeedZ * ft;
+    // 3. Update Cinema-only animated street pigeons (skipped completely in Game Mode!)
+    if (!gameplayMode) {
+      for (const p of pigeons) {
+        const ft = t - p.takeoffTime;
+        if (ft <= 0) {
+          // Perched & charmingly pecking/strutting on the cobblestones
+          const peck = Math.max(0, Math.sin(t * 3.8 + p.phase) - 0.55) * 2.2;
+          const step = Math.sin(t * 2.2 + p.phase) * 0.08;
+          p.group.position.set(p.startX + Math.sin(p.startYaw) * step, 0.0, p.startZ + Math.cos(p.startYaw) * step);
+          p.group.rotation.set(0, p.startYaw + Math.sin(t * 0.8 + p.phase) * 0.25, 0);
+          p.head.rotation.x = peck * 0.65;
+          // Wings neatly folded tight against body
+          p.leftWing.rotation.set(0, -0.15, -1.25);
+          p.rightWing.rotation.set(0, 0.15, 1.25);
+          p.group.visible = true;
+        } else {
+          // Spiraling upward takeoff flight across the sunlit street!
+          const easeLift = smoothstepJS(0, 0.35, ft);
+          const arcX = p.startX + p.flyDirX * ft + Math.sin(ft * 2.4 + p.phase) * 0.65 * easeLift;
+          const arcY = 0.05 + p.climbRate * Math.pow(ft, 1.08) + 0.35 * Math.sin(ft * 3.1 + p.phase);
+          const arcZ = p.startZ + p.flySpeedZ * ft;
 
-        // Instantaneous velocity heading for natural banking
-        const vx = p.flyDirX + Math.cos(ft * 2.4 + p.phase) * 0.65 * 2.4 * easeLift;
-        const vz = p.flySpeedZ;
-        const yaw = Math.atan2(vx, vz);
-        const bank = -Math.atan2(vx, vz) * 0.45;
-        const pitch = -Math.min(0.45, 0.35 * easeLift);
+          // Instantaneous velocity heading for natural banking
+          const vx = p.flyDirX + Math.cos(ft * 2.4 + p.phase) * 0.65 * 2.4 * easeLift;
+          const vz = p.flySpeedZ;
+          const yaw = Math.atan2(vx, vz);
+          const bank = -Math.atan2(vx, vz) * 0.45;
+          const pitch = -Math.min(0.45, 0.35 * easeLift);
 
-        p.group.position.set(arcX, arcY, arcZ);
-        p.group.rotation.set(pitch, yaw, bank);
-        p.head.rotation.x = -0.15;
+          p.group.position.set(arcX, arcY, arcZ);
+          p.group.rotation.set(pitch, yaw, bank);
+          p.head.rotation.x = -0.15;
 
-        // Brisk rhythmic wing flapping!
-        const flap = Math.sin(ft * p.flapFreq * Math.PI * 2 + p.phase);
-        p.leftWing.rotation.set(0.12 * flap, 0, 0.18 + 0.82 * flap);
-        p.rightWing.rotation.set(0.12 * flap, 0, -0.18 - 0.82 * flap);
-        p.group.visible = arcY < 26;
+          // Brisk rhythmic wing flapping!
+          const flap = Math.sin(ft * p.flapFreq * Math.PI * 2 + p.phase);
+          p.leftWing.rotation.set(0.12 * flap, 0, 0.18 + 0.82 * flap);
+          p.rightWing.rotation.set(0.12 * flap, 0, -0.18 - 0.82 * flap);
+          p.group.visible = arcY < 26;
+        }
       }
     }
 
@@ -2728,13 +3222,20 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
         x += x >= 0 ? 1.8 : -1.8;
       }
 
+      // In Game Mode, smoothly fade out leaves approaching the chase camera lens (1.8m..3.2m); Cinema untouched!
+      let leafScale = lp.scale;
+      if (gameplayMode && camPos) {
+        const distToCam = Math.hypot(x - camPos.x, y - camPos.y, z - camPos.z);
+        leafScale *= smoothstepJS(1.8, 3.2, distToCam);
+      }
+
       dummyObj.position.set(x, y, z);
       dummyObj.rotation.set(
         t * lp.spinX + lp.phase,
         t * lp.spinY + lp.phase * 0.7,
         Math.sin(t * 3.0 + lp.phase) * 0.9
       );
-      dummyObj.scale.setScalar(lp.scale);
+      dummyObj.scale.setScalar(leafScale);
       dummyObj.updateMatrix();
       leavesMesh.setMatrixAt(i, dummyObj.matrix);
     }
@@ -2744,6 +3245,8 @@ export function createStreet(duration = 14.0, isWebGPU = false): StreetSystem {
   return {
     root,
     update,
+    setTheme,
+    setGameplayMode,
     ready: textures.ready,
     dustCount: MOTE_COUNT,
     usesGpuComputeDust: Boolean(dustComputeNode)

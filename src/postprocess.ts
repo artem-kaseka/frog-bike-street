@@ -3,6 +3,8 @@ import {
   Fn,
   If,
   Loop,
+  abs,
+  atan,
   builtinAOContext,
   clamp,
   convertToTexture,
@@ -17,6 +19,7 @@ import {
   interleavedGradientNoise,
   length,
   max,
+  min,
   mix,
   mrt,
   normalView,
@@ -27,6 +30,7 @@ import {
   renderOutput,
   screenSize,
   screenUV,
+  sin,
   smoothstep,
   uniform,
   vec2,
@@ -61,6 +65,16 @@ export interface CinematicPostPipeline {
   setPostEnabled(enabled: boolean): void;
   setBloomEnabled(enabled: boolean): void;
   setGtaoStrength(strength: number): void;
+  setGameFx(enabled: boolean): void;
+  setSpeedLines(boostStrength: number, flowStrength: number, boostIgnitionPulse?: number): void;
+  setBoostIgnitionPulse(pulse: number): void;
+  setReducedMotion(reduced: boolean): void;
+  setGameplayPerfMode(isGame: boolean): void;
+  setColorGrade(
+    coolShadow: [number, number, number],
+    warmHighlight: [number, number, number],
+    bloomStrength: number
+  ): void;
   compileAsync(): Promise<void>;
   render(params: PostProcessUniforms): void;
   dispose(): void;
@@ -101,6 +115,15 @@ export function createCinematicPostPipeline(
   const uPrevViewProj = uniform(new THREE.Matrix4());
   const uBloomMix = uniform(1.0);
   const uGtaoMix = uniform(initialPostEnabled && quality !== 'low' ? 1.0 : 0.0);
+  // Game-only FX gate (0.0 in Cinema Mode -> 100% pixel-faithful golden-hour look; 1.0 in Game Mode)
+  const uGameFx = uniform(0.0);
+  const uSpeedLines = uniform(0.0);
+  const uBoostIgnitionPulse = uniform(0.0);
+  const uFlowStrength = uniform(0.0);
+  const uReducedMotion = uniform(0.0);
+  // Vector3 uniforms avoid accidental color-space conversion and match baseline golden-hour values exactly!
+  const uCoolShadow = uniform(new THREE.Vector3(0.84, 0.93, 1.15));
+  const uWarmSun = uniform(new THREE.Vector3(1.08, 1.0, 0.9));
 
   // --- STAGE 1: Opaque Depth + View-Space Normal Pre-Pass (for GTAO, DoF & Velocity Motion Blur) ---
   const prePass = pass(scene, camera, {
@@ -168,21 +191,28 @@ export function createCinematicPostPipeline(
     const baseCol = sceneColor.sample(uv0).rgb.toVar();
     const accum = baseCol.toVar();
 
-    // 4A. Deterministic camera-reprojection velocity motion blur (rushing cobblestones, hero stays tack-sharp!)
-    If(uMotionBlurStrength.greaterThan(0.01).and(rawD.lessThan(0.9999)), () => {
+    // 4A. Deterministic camera-reprojection velocity motion blur (IGN-jittered, hero-protected, disabled in reducedMotion!)
+    const effMbStrength = uMotionBlurStrength.mul(float(1.0).sub(uReducedMotion));
+    If(effMbStrength.greaterThan(0.01).and(rawD.lessThan(0.9999)), () => {
       const viewPos = getViewPosition(uv0, rawD, uCurrProjInv);
       const worldPos = uCurrCamWorld.mul(vec4(viewPos, 1.0)).xyz.toVar();
       const prevClip = uPrevViewProj.mul(vec4(worldPos, 1.0));
       const prevUv = getScreenPositionFromClip(prevClip);
-      const vel = uv0.sub(prevUv).mul(uMotionBlurStrength).toVar();
+      const vel = uv0.sub(prevUv).mul(effMbStrength).toVar();
 
       const isGround = float(1.0).sub(smoothstep(float(0.05), float(0.22), worldPos.y));
       const heroMask = smoothstep(uHeroProtectDist.mul(0.80), uHeroProtectDist.mul(1.15), linD);
       const blurWeight = max(heroMask, isGround.mul(smoothstep(float(0.45), float(0.95), linD)));
-      vel.mulAssign(blurWeight);
+      // In Game Mode gently emphasize peripheral rush while keeping central sightline crystal-sharp
+      const periphScale = mix(
+        float(1.0),
+        float(0.28).add(smoothstep(float(0.16), float(0.56), length(uv0.sub(0.5))).mul(0.72)),
+        uGameFx
+      );
+      vel.mulAssign(blurWeight.mul(periphScale));
 
       const velLen = length(vel).toVar();
-      const maxVel = float(0.032);
+      const maxVel = mix(float(0.032), float(0.016), uGameFx);
       If(velLen.greaterThan(maxVel), () => {
         vel.mulAssign(maxVel.div(max(velLen, float(1e-5))));
       });
@@ -190,45 +220,57 @@ export function createCinematicPostPipeline(
       If(velLen.greaterThan(0.0008), () => {
         const mbSum = baseCol.toVar();
         const mbW = float(1.0).toVar();
-        Loop({ start: int(1), end: int(7), type: 'int', condition: '<=' }, ({ i: mbi }) => {
-          const fi = float(mbi).div(7.0).sub(0.5).mul(2.0);
-          const suv = clamp(uv0.add(vel.mul(fi)), float(0.002), float(0.998)).toVar();
-          const sLin = readLinearDepth(readRawDepth(suv));
-          const w = smoothstep(float(0.0), float(0.45), sLin.sub(linD).add(0.45)).toVar();
-          mbSum.addAssign(sceneColor.sample(suv).rgb.mul(w));
-          mbW.addAssign(w);
+        // Centered sample offsets + IGN jitter eliminate stepped ghost copies!
+        const jitter = interleavedGradientNoise(viewportCoordinate.xy).sub(0.5);
+        If(uGameFx.greaterThan(0.5), () => {
+          Loop({ start: int(0), end: int(4), type: 'int', condition: '<' }, ({ i: mbi }) => {
+            const fi = float(mbi).add(0.5).add(jitter).div(4.0).sub(0.5).mul(2.0);
+            const suv = clamp(uv0.add(vel.mul(fi)), float(0.002), float(0.998)).toVar();
+            const sLin = readLinearDepth(readRawDepth(suv));
+            const w = smoothstep(float(0.0), float(0.45), sLin.sub(linD).add(0.45)).toVar();
+            mbSum.addAssign(sceneColor.sample(suv).rgb.mul(w));
+            mbW.addAssign(w);
+          });
+        }).Else(() => {
+          Loop({ start: int(0), end: int(7), type: 'int', condition: '<' }, ({ i: mbi }) => {
+            const fi = float(mbi).add(0.5).add(jitter).div(7.0).sub(0.5).mul(2.0);
+            const suv = clamp(uv0.add(vel.mul(fi)), float(0.002), float(0.998)).toVar();
+            const sLin = readLinearDepth(readRawDepth(suv));
+            const w = smoothstep(float(0.0), float(0.45), sLin.sub(linD).add(0.45)).toVar();
+            mbSum.addAssign(sceneColor.sample(suv).rgb.mul(w));
+            mbW.addAssign(w);
+          });
         });
         accum.assign(mbSum.div(mbW));
       });
     });
 
-    // 4B. Shallow Depth of Field Bokeh (asymmetric Pixar background melt with foreground silhouette protection!)
-    const coc = float(0.0).toVar();
+    // 4B. Shallow Depth of Field Bokeh (cleanly bypassed when uDofStrength <= 0.01 with zero shader recompiles!)
     If(uDofStrength.greaterThan(0.01), () => {
       const distDiff = linD.sub(uFocusDist).abs();
       const bgScale = linD.greaterThan(uFocusDist).select(float(1.0), float(0.45));
-      coc.assign(clamp(distDiff.div(max(linD, float(0.5))).mul(uDofStrength).mul(bgScale).mul(1.35), float(0.0), float(1.0)));
-    });
+      const coc = clamp(distDiff.div(max(linD, float(0.5))).mul(uDofStrength).mul(bgScale).mul(1.35), float(0.0), float(1.0)).toVar();
 
-    If(coc.greaterThan(0.04), () => {
-      const texel = vec2(1.0).div(screenSize).toVar();
-      const radius = coc.mul(8.5).toVar();
-      const dofSum = accum.toVar();
-      const dofW = float(1.0).toVar();
+      If(coc.greaterThan(0.04), () => {
+        const texel = vec2(1.0).div(screenSize).toVar();
+        const radius = coc.mul(8.5).toVar();
+        const dofSum = accum.toVar();
+        const dofW = float(1.0).toVar();
 
-      for (let i = 0; i < POISSON.length; i++) {
-        const [px, py] = POISSON[i];
-        const suv = clamp(uv0.add(vec2(px, py).mul(radius).mul(texel)), float(0.002), float(0.998)).toVar();
-        const sLin = readLinearDepth(readRawDepth(suv)).toVar();
-        const sCoc = clamp(sLin.sub(uFocusDist).abs().div(max(sLin, float(0.5))).mul(uDofStrength).mul(1.35), float(0.0), float(1.0));
-        const w = sLin.lessThan(linD.sub(0.18)).select(smoothstep(float(0.05), float(0.35), sCoc), float(1.0)).toVar();
-        const sc = sceneColor.sample(suv).rgb.toVar();
-        const lum = dot(sc, vec3(0.2126, 0.7152, 0.0722));
-        w.mulAssign(float(1.0).add(smoothstep(float(0.85), float(2.0), lum).mul(0.35)));
-        dofSum.addAssign(sc.mul(w));
-        dofW.addAssign(w);
-      }
-      accum.assign(mix(accum, dofSum.div(dofW), smoothstep(float(0.04), float(0.22), coc)));
+        for (let i = 0; i < POISSON.length; i++) {
+          const [px, py] = POISSON[i];
+          const suv = clamp(uv0.add(vec2(px, py).mul(radius).mul(texel)), float(0.002), float(0.998)).toVar();
+          const sLin = readLinearDepth(readRawDepth(suv)).toVar();
+          const sCoc = clamp(sLin.sub(uFocusDist).abs().div(max(sLin, float(0.5))).mul(uDofStrength).mul(1.35), float(0.0), float(1.0));
+          const w = sLin.lessThan(linD.sub(0.18)).select(smoothstep(float(0.05), float(0.35), sCoc), float(1.0)).toVar();
+          const sc = sceneColor.sample(suv).rgb.toVar();
+          const lum = dot(sc, vec3(0.2126, 0.7152, 0.0722));
+          w.mulAssign(float(1.0).add(smoothstep(float(0.85), float(2.0), lum).mul(0.35)));
+          dofSum.addAssign(sc.mul(w));
+          dofW.addAssign(w);
+        }
+        accum.assign(mix(accum, dofSum.div(dofW), smoothstep(float(0.04), float(0.22), coc)));
+      });
     });
 
     return vec4(accum, 1.0);
@@ -237,14 +279,18 @@ export function createCinematicPostPipeline(
   // Bake linear HDR DoF+MotionBlur once into an auto-sized HalfFloat RTT so bloom & grading sample cheaply!
   const fxTex = convertToTexture(dofVelNode);
 
-  // --- STAGE 5: Selective Golden-Hour Halation Bloom (HDR highlights + strong MRT emissives: lanterns & brass bell!) ---
+  // --- STAGE 5: Selective Golden-Hour Halation Bloom (Cinema exact baseline vs Game soft-clamped single-count!) ---
   const bloomSource = Fn(() => {
     const hdrCol = fxTex.sample(screenUV).rgb;
     const emCol = sceneEmissive.sample(screenUV).rgb;
-    // Only strong emissives (> 0.85, i.e. glowing wall lanterns, street lamps, brass bell & eye catchlights) boost selective glow!
+    // Cinema path (uGameFx = 0): strong MRT emissives boost selective golden-hour glow identically to baseline
     const emLuma = max(emCol.r, max(emCol.g, emCol.b));
     const selectiveEm = emCol.mul(smoothstep(float(0.82), float(1.35), emLuma)).mul(0.65);
-    return vec4(hdrCol.add(selectiveEm), 1.0);
+    const cinemaSrc = hdrCol.add(selectiveEm);
+    // Game path (uGameFx = 1): soft-clamp HDR highlights at 2.0 and do NOT double-add MRT emissive (stops boss/hoop/pad blowouts!)
+    const maxHdr = max(max(hdrCol.r, max(hdrCol.g, hdrCol.b)), float(0.001));
+    const gameSrc = hdrCol.mul(min(float(1.0), float(2.0).div(maxHdr)));
+    return vec4(mix(cinemaSrc, gameSrc, uGameFx), 1.0);
   })();
 
   const bloomPass = bloom(bloomSource, 0.34, 0.62, 1.05);
@@ -269,11 +315,9 @@ export function createCinematicPostPipeline(
     const b = fxTex.sample(clamp(uv0.sub(caOffset), float(0.001), float(0.999))).b;
     const hdr = vec3(r, g, b).add(bloomPass.rgb.mul(uBloomMix)).toVar();
 
-    // Linear-space Pixar golden-hour highlight warmth vs deep cool-cobalt shadow contrast (pre-tonemap)
+    // Linear-space Pixar highlight warmth vs cool-cobalt shadow contrast (pre-tonemap)
     const lumHdr = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
-    const coolShadow = vec3(0.84, 0.93, 1.15);
-    const warmSun = vec3(1.08, 1.00, 0.90);
-    hdr.mulAssign(mix(coolShadow, warmSun, smoothstep(float(0.06), float(0.75), lumHdr)));
+    hdr.mulAssign(mix(uCoolShadow, uWarmSun, smoothstep(float(0.06), float(0.75), lumHdr)));
 
     return vec4(max(hdr, vec3(0.0)), 1.0);
   })();
@@ -310,6 +354,47 @@ export function createCinematicPostPipeline(
     const vig = float(1.0).sub(smoothstep(float(0.32), float(0.90), r2.mul(1.40)).mul(0.22));
     col.mulAssign(vig);
 
+    // Game-only subtle polar-noise cream radial speed lines (strictly outside rad > 0.55) + warm Flow rim glow!
+    // Zero-cost / exact 0.0 in Cinema Mode (uGameFx = 0).
+    If(uGameFx.greaterThan(0.5), () => {
+      const pNorm = centered.mul(2.0);
+      const rad = length(pNorm).toVar();
+
+      const ignitionPunch = clamp(uBoostIgnitionPulse, float(0.0), float(1.0));
+      const speedGate = max(uSpeedLines, ignitionPunch).mul(float(1.0).sub(uReducedMotion));
+      If(speedGate.greaterThan(0.01).and(rad.greaterThan(0.55)), () => {
+        const ang = atan(pNorm.y, pNorm.x).toVar();
+        const spokeA = floor(ang.mul(28.0));
+        const spokeB = floor(ang.mul(46.0).add(5.3));
+        const hashA = fract(sin(spokeA.mul(127.1).add(11.3)).mul(43758.5453));
+        const hashB = fract(sin(spokeB.mul(269.5).add(7.1)).mul(43758.5453));
+        const localA = abs(fract(ang.mul(28.0)).sub(0.5));
+        const localB = abs(fract(ang.mul(46.0).add(5.3)).sub(0.5));
+        const needleA = smoothstep(float(0.14), float(0.015), localA).mul(smoothstep(float(0.62), float(0.96), hashA));
+        const needleB = smoothstep(float(0.12), float(0.015), localB).mul(smoothstep(float(0.70), float(0.98), hashB));
+        const pulseA = smoothstep(float(0.25), float(0.95), sin(rad.mul(6.5).sub(uTime.mul(18.0)).add(hashA.mul(24.0))).mul(0.5).add(0.5));
+        const pulseB = smoothstep(float(0.30), float(0.95), sin(rad.mul(9.0).sub(uTime.mul(24.0)).add(hashB.mul(31.0))).mul(0.5).add(0.5));
+        const radialMask = smoothstep(float(0.55), float(1.04), rad);
+        const streak = clamp(needleA.mul(pulseA).add(needleB.mul(pulseB).mul(0.75)), float(0.0), float(1.0));
+        const lineCap = mix(float(0.20), float(0.34), ignitionPunch);
+        const lineAlpha = clamp(streak.mul(radialMask).mul(speedGate).mul(lineCap), float(0.0), lineCap);
+        col.assign(mix(col, vec3(1.0, 0.96, 0.86), lineAlpha));
+      });
+
+      If(uFlowStrength.greaterThan(0.05), () => {
+        const flowRim = smoothstep(float(0.66), float(1.26), rad);
+        const flowPulse = mix(
+          float(0.84).add(sin(uTime.mul(4.5)).mul(0.16)),
+          float(0.92),
+          uReducedMotion
+        );
+        const flowWeight = smoothstep(float(0.05), float(0.22), uFlowStrength).mul(uFlowStrength);
+        const flowAlpha = clamp(flowRim.mul(flowWeight).mul(flowPulse).mul(0.16), float(0.0), float(0.16));
+        const warmGoldRim = min(col.add(vec3(0.46, 0.34, 0.12)), vec3(1.0, 0.94, 0.76));
+        col.assign(mix(col, warmGoldRim, flowAlpha));
+      });
+    });
+
     // Deterministic 60fps micro film grain + interleaved gradient noise (blue-noise-like) 8-bit anti-banding dither!
     const frameStep = floor(uTime.mul(60.0).add(0.5));
     const grain = grainHash(viewportCoordinate.xy, frameStep).sub(0.5).mul(0.013);
@@ -323,7 +408,15 @@ export function createCinematicPostPipeline(
   const blockingOutputNode = renderOutput(sceneColor);
 
   let postEnabled = initialPostEnabled;
+  let gameFxEnabled = false;
+  let gameplayPerfMode = false;
+  let requestedBloomStrength = 0.34;
   pipeline.outputNode = postEnabled ? fullOutputNode : blockingOutputNode;
+
+  function syncBloomStrength(): void {
+    const cap = gameFxEnabled ? 0.38 : 1.5;
+    bloomPass.strength.value = Math.max(0, Math.min(cap, requestedBloomStrength));
+  }
 
   function setPostEnabled(enabled: boolean): void {
     if (postEnabled === enabled) return;
@@ -342,6 +435,66 @@ export function createCinematicPostPipeline(
 
   function setGtaoStrength(strength: number): void {
     uGtaoMix.value = Math.max(0, Math.min(1.5, strength));
+  }
+
+  function setGameplayPerfMode(isGame: boolean): void {
+    if (gameplayPerfMode === isGame) return;
+    gameplayPerfMode = isGame;
+    // Trim GTAO & bilateral blur pixel footprint via resolutionScale (ZERO shader recompiles!)
+    const blurNode = aoBlurred as unknown as { resolutionScale: number };
+    if (isGame) {
+      aoPass.resolutionScale = quality === 'high' ? 0.375 : 0.33;
+      blurNode.resolutionScale = 0.5;
+      aoPass.scale.value = 1.32;
+    } else {
+      aoPass.resolutionScale = 0.5;
+      blurNode.resolutionScale = 1.0;
+      aoPass.scale.value = 1.48;
+    }
+  }
+
+  function setGameFx(enabled: boolean): void {
+    if (gameFxEnabled === enabled) return;
+    gameFxEnabled = enabled;
+    uGameFx.value = enabled ? 1.0 : 0.0;
+    if (!enabled) {
+      uSpeedLines.value = 0.0;
+      uBoostIgnitionPulse.value = 0.0;
+      uFlowStrength.value = 0.0;
+    }
+    setGameplayPerfMode(enabled);
+    syncBloomStrength();
+  }
+
+  function setBoostIgnitionPulse(pulse: number): void {
+    if (!gameFxEnabled) {
+      uBoostIgnitionPulse.value = 0.0;
+      return;
+    }
+    uBoostIgnitionPulse.value = Math.max(0, Math.min(1, Number.isFinite(pulse) ? pulse : 0));
+  }
+
+  function setSpeedLines(boostStrength: number, flowStrength: number, boostIgnitionPulse?: number): void {
+    uSpeedLines.value = Math.max(0, Math.min(1, Number.isFinite(boostStrength) ? boostStrength : 0));
+    uFlowStrength.value = Math.max(0, Math.min(1, Number.isFinite(flowStrength) ? flowStrength : 0));
+    if (boostIgnitionPulse !== undefined) {
+      setBoostIgnitionPulse(boostIgnitionPulse);
+    }
+  }
+
+  function setReducedMotion(reduced: boolean): void {
+    uReducedMotion.value = reduced ? 1.0 : 0.0;
+  }
+
+  function setColorGrade(
+    coolShadow: [number, number, number],
+    warmHighlight: [number, number, number],
+    bloomStrength: number
+  ): void {
+    uCoolShadow.value.set(coolShadow[0], coolShadow[1], coolShadow[2]);
+    uWarmSun.value.set(warmHighlight[0], warmHighlight[1], warmHighlight[2]);
+    requestedBloomStrength = bloomStrength;
+    syncBloomStrength();
   }
 
   async function compileAsync(): Promise<void> {
@@ -384,6 +537,12 @@ export function createCinematicPostPipeline(
     setPostEnabled,
     setBloomEnabled,
     setGtaoStrength,
+    setGameFx,
+    setSpeedLines,
+    setBoostIgnitionPulse,
+    setReducedMotion,
+    setGameplayPerfMode,
+    setColorGrade,
     compileAsync,
     render,
     dispose
